@@ -8,7 +8,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { DrinkPhoto } from '../../components/DrinkPhoto';
 import { useInventory } from '../../hooks/useInventory';
 import { apiRequest } from '../../lib/api';
-import { BobAccess, BOB_MONTHLY_PRICE, BOB_AI_BUDGET, clearStoredBobAccess, purchaseBob, readStoredBobAccess, restoreBob } from '../../lib/subscription';
+import { BobAccess, BOB_MONTHLY_PRICE, clearStoredBobAccess, deleteAccount, purchaseBob, readStoredBobAccess, restoreBob } from '../../lib/subscription';
 
 function BobDrinkThumbnail({ drinkName, size = 60, colors }: { drinkName: string, size?: number, colors: any }) {
   return (
@@ -72,7 +72,6 @@ export default function BobScreen() {
     readStoredBobAccess().then((value) => {
       if (!active) return;
       setAccess(value);
-      if (!value) setAccessNotice(`Subscribe for ${BOB_MONTHLY_PRICE}/month to use Bob's chat and voice. Includes ${BOB_AI_BUDGET} of AI usage per subscription month.`);
       setAccessReady(true);
     }).catch(() => {
       if (active) setAccessReady(true);
@@ -187,13 +186,13 @@ export default function BobScreen() {
       }
       const token = accessRef.current?.accessToken;
       if (!token) return;
-      const json = await apiRequest<{ status: string; text: string; remaining_usd: string; spent_usd: string }>('/api/v2/transcribe', {
+      const json = await apiRequest<{ status: string; text: string; free_chats_remaining?: number; subscribed?: boolean }>('/api/v2/transcribe', {
         method: 'POST', body: formData, signal: controller.signal,
         headers: { Authorization: `Bearer ${token}` },
       }, 45000);
       if (mounted.current && !controller.signal.aborted) {
         setInputText(json.text);
-        setAccess(current => current ? { ...current, remainingUsd: json.remaining_usd, spentUsd: json.spent_usd } : current);
+        setAccess(current => current && typeof json.free_chats_remaining === 'number' ? { ...current, freeChatsRemaining: json.free_chats_remaining, subscribed: Boolean(json.subscribed) } : current);
       }
     } catch (error) {
       if (mounted.current && !controller.signal.aborted && !(await loseAccess(error))) {
@@ -221,14 +220,14 @@ export default function BobScreen() {
     try {
       const token = accessRef.current?.accessToken;
       if (!token) return;
-      const json = await apiRequest<{ status: string; bob_says: string; recipe_id?: number; recipe_name?: string; glass_type?: string; budget_usd?: string; spent_usd?: string; remaining_usd?: string }>('/api/v2/chat_with_bob', {
+      const json = await apiRequest<{ status: string; bob_says: string; recipe_id?: number; recipe_name?: string; glass_type?: string; free_chats_remaining?: number; subscribed?: boolean }>('/api/v2/chat_with_bob', {
         method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ user_message: pending.text, inventory: pending.inventory, use_inventory: pending.useCabinet }),
         signal: controller.signal,
       }, 45000);
       if (typeof json.bob_says !== 'string') throw new Error('Bob could not reply. Please try again.');
-      if (mounted.current && json.remaining_usd) {
-        setAccess((current) => current ? { ...current, budgetUsd: json.budget_usd || current.budgetUsd, spentUsd: json.spent_usd || current.spentUsd, remainingUsd: json.remaining_usd || current.remainingUsd } : current);
+      if (mounted.current && typeof json.free_chats_remaining === 'number') {
+        setAccess((current) => current ? { ...current, freeChatsRemaining: json.free_chats_remaining ?? current.freeChatsRemaining, subscribed: Boolean(json.subscribed) } : current);
       }
       if (mounted.current && !controller.signal.aborted) setMessages(prev => [...prev, {
         id: `bob-${Date.now()}`, role: 'bob', text: json.bob_says,
@@ -291,7 +290,9 @@ export default function BobScreen() {
         <View style={[styles.fixedHeader, { backgroundColor: colors.background, borderBottomColor: colors.border, paddingRight: 72 }]}>
           <View>
             <Text style={{ fontSize: 24, fontWeight: '900', color: colors.text, letterSpacing: 1 }}>ASK BOB</Text>
-            <Text style={{ fontSize: 12, color: colors.subtext }}>{access ? `Monthly model allowance: $${access.remainingUsd} of $${access.budgetUsd} left` : 'Your AI Bartender'}</Text>
+            <Text style={{ fontSize: 12, color: colors.subtext }}>{access?.subscribed ? 'Subscribed' : `Free chats left: ${access?.freeChatsRemaining ?? 0}`}</Text>
+            <TouchableOpacity onPress={() => clearStoredBobAccess()}><Text style={{ color: colors.subtext, fontSize: 12 }}>Sign out</Text></TouchableOpacity>
+            <TouchableOpacity onPress={() => deleteAccount().catch(() => setRequestError('The account could not be deleted.'))}><Text style={{ color: colors.subtext, fontSize: 12 }}>Delete account</Text></TouchableOpacity>
           </View>
         </View>
 
@@ -306,11 +307,11 @@ export default function BobScreen() {
             </View>
           </View>
         </Modal>
-        {!accessReady ? <ActivityIndicator style={{ marginTop: 40 }} color={themePrimary} /> : !access ? (
+        {!accessReady ? <ActivityIndicator style={{ marginTop: 40 }} color={themePrimary} /> : access && !access.subscribed && access.freeChatsRemaining <= 0 ? (
           <View style={styles.paywall}>
             <Text style={{ color: colors.text, fontSize: 22, fontWeight: '800' }}>Bob is {BOB_MONTHLY_PRICE}/month</Text>
             <Text style={{ color: colors.subtext, fontSize: 16, lineHeight: 24 }}>
-              Library, search, cabinet, recipe studio, and saved versions stay free. Bob's chat and voice are included in the monthly subscription. Model usage in each paid period is capped at {BOB_AI_BUDGET}, shared by chat and voice.
+              Talk with Bob and let him recommend a cocktail for you. The library, search, cabinet, recipe studio, and saved versions stay free.
             </Text>
             {paywallError && <Text accessibilityRole="alert" style={{ color: colors.text }}>{paywallError}</Text>}
             <TouchableOpacity accessibilityRole="button" disabled={paywallBusy} style={[styles.paywallButton, { backgroundColor: themePrimary }]} onPress={async () => {

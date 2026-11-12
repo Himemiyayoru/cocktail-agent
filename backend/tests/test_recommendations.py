@@ -106,7 +106,13 @@ class RouteTests(unittest.TestCase):
             spec.loader.exec_module(cls.api)
 
     def subscriber_headers(self, account="route-subscriber"):
-        token = self.api.billing.activate_subscription(account, int(time.time()) + 30 * 24 * 3600)
+        email = f"{account}@example.com"
+        try:
+            token, info = self.api.accounts.register_email(email, "password1")
+        except self.api.accounts.AccountError:
+            token, info = self.api.accounts.login_email(email, "password1")
+        self.api.billing.activate_subscription(account, int(time.time()) + 30 * 24 * 3600)
+        self.api.billing.link_to_user(account, info["user_id"])
         return {"Authorization": f"Bearer {token}"}
 
     def setUp(self):
@@ -205,7 +211,7 @@ class RouteTests(unittest.TestCase):
         self.api.billing.set_spent_nano("capped-account", self.api.billing.MONTHLY_BUDGET_NANO)
         blocked = self.client.post("/api/v2/chat_with_bob", headers=headers, json={"user_message": "Hello"})
         self.assertEqual(blocked.status_code, 402)
-        self.assertIn("4.00", blocked.json()["detail"])
+        self.assertIn("used up", blocked.json()["detail"])
         create.assert_not_awaited()
 
     def test_voice_uses_same_budget_and_never_calls_provider_when_capped(self):

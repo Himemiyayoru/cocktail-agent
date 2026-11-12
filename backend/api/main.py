@@ -12,9 +12,10 @@ from openai import AsyncOpenAI, OpenAI
 from dotenv import load_dotenv
 
 if __package__:
-    from . import billing, store_receipts
+    from . import accounts, billing, store_receipts
     from .recommendations import find_exact_recipe, match_recipes, normalize_inventory, normalize_name, rank_substitutes
 else:
+    import accounts
     import billing
     import store_receipts
     from recommendations import find_exact_recipe, match_recipes, normalize_inventory, normalize_name, rank_substitutes
@@ -115,19 +116,24 @@ class BobSubscriptionRequest(BaseModel):
     purchase_token: str = Field(min_length=1, max_length=20000)
 
 
-def require_bob_subscriber(request: Request) -> str:
+def bearer_token(request: Request) -> str:
     header = request.headers.get("authorization", "")
-    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
-    state, account_id = billing.access_state(token)
-    if state == "expired":
-        raise HTTPException(status_code=402, detail=billing.EXPIRED_MESSAGE)
-    if state != "active" or account_id is None:
-        raise HTTPException(status_code=401, detail=billing.PAYWALL_MESSAGE)
-    return account_id
+    return header[7:].strip() if header.lower().startswith("bearer ") else ""
 
 
-def with_allowance(account_id, payload):
-    payload.update(billing.public_allowance(account_id))
+def require_user(request: Request) -> str:
+    user_id = accounts.require_user(bearer_token(request))
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="Sign in to use Bob's Special Blend.")
+    return user_id
+
+
+def bob_payload(user_id, store_id, payload):
+    info = accounts.profile(user_id)
+    payload["subscribed"] = info["subscribed"]
+    payload["free_chats_remaining"] = info["free_chats_remaining"]
+    if store_id:
+        payload.update(billing.public_allowance(store_id))
     return payload
 
 
@@ -323,28 +329,110 @@ def run_physics_simulation(recipe_name: str, method: str, components: List[dict]
 # ==========================================
 # 6. Whisper Audio Transcription (Cloud)
 # ==========================================
+class AccountRequest(BaseModel):
+    email: Optional[str] = None
+    password: Optional[str] = None
+    phone: Optional[str] = None
+    code: Optional[str] = None
+    id_token: Optional[str] = None
+    identity_token: Optional[str] = None
+
+
+def account_result(token, info):
+    return {"status": "success", "access_token": token, **info}
+
+
+@app.post("/api/v2/auth/email/register")
+def register_email(req: AccountRequest):
+    try:
+        token, info = accounts.register_email(req.email, req.password)
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return account_result(token, info)
+
+
+@app.post("/api/v2/auth/email/login")
+def login_email(req: AccountRequest):
+    try:
+        token, info = accounts.login_email(req.email, req.password)
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return account_result(token, info)
+
+
+@app.post("/api/v2/auth/phone/start")
+def start_phone(req: AccountRequest):
+    try:
+        return accounts.start_phone(req.phone)
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
+@app.post("/api/v2/auth/phone/verify")
+def verify_phone(req: AccountRequest):
+    try:
+        token, info = accounts.verify_phone(req.phone, req.code)
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return account_result(token, info)
+
+
+@app.post("/api/v2/auth/google")
+def login_google(req: AccountRequest):
+    try:
+        token, info = accounts.login_google(req.id_token or "")
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return account_result(token, info)
+
+
+@app.post("/api/v2/auth/apple")
+def login_apple(req: AccountRequest):
+    try:
+        token, info = accounts.login_apple(req.identity_token or "")
+    except accounts.AccountError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    return account_result(token, info)
+
+
+@app.get("/api/v2/account")
+def account_profile(request: Request):
+    user_id = require_user(request)
+    return {"status": "success", **accounts.profile(user_id)}
+
+
+@app.delete("/api/v2/account")
+def delete_account(request: Request):
+    user_id = require_user(request)
+    accounts.delete_account(user_id)
+    return {"status": "success"}
+
+
 @app.get("/api/v2/bob/access")
 def bob_access(request: Request):
-    account_id = require_bob_subscriber(request)
-    return {"status": "success", **billing.public_allowance(account_id)}
+    user_id = require_user(request)
+    return bob_payload(user_id, billing.store_account_for_user(user_id), {"status": "success"})
 
 
 @app.post("/api/v2/bob/subscription")
-def activate_bob_subscription(req: BobSubscriptionRequest):
+def activate_bob_subscription(req: BobSubscriptionRequest, request: Request):
+    user_id = require_user(request)
     try:
         account_id, expires_at = store_receipts.verify(req.platform, req.product_id, req.purchase_token)
-        token = billing.activate_subscription(account_id, expires_at)
+        billing.activate_subscription(account_id, expires_at)
+        billing.link_to_user(account_id, user_id)
     except store_receipts.BillingNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (store_receipts.InvalidReceipt, ValueError) as exc:
         raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE) from exc
-    return {"status": "success", "access_token": token, **billing.public_allowance(account_id)}
+    return bob_payload(user_id, account_id, {"status": "success"})
 
 
 @app.post("/api/v2/transcribe")
 async def transcribe_audio(request: Request, audio_file: UploadFile = File(...)):
     """Meter chat and voice against the same server-side monthly allowance."""
-    account_id = require_bob_subscriber(request)
+    user_id = require_user(request)
+    store_id = billing.store_account_for_user(user_id)
     if openai_client is None:
         raise HTTPException(status_code=503, detail="Voice transcription is unavailable. You can still type your message.")
     from starlette.concurrency import run_in_threadpool
@@ -361,16 +449,20 @@ async def transcribe_audio(request: Request, audio_file: UploadFile = File(...))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Whisper: $0.006/minute, rounded up to a whole second.
     reserved = math.ceil(seconds) * 100_000
-    period_id = billing.try_reserve(account_id, reserved)
-    if not period_id:
-        raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
+    if store_id is None:
+        if accounts.free_chats_remaining(user_id) <= 0:
+            raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE)
+    else:
+        period_id = billing.try_reserve(store_id, reserved)
+        if not period_id:
+            raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
     try:
         result = await run_in_threadpool(
             openai_client.audio.transcriptions.create,
             model="whisper-1", file=("voice.wav", wav, "audio/wav"),
         )
         # Normalized PCM duration is known before sending; no client duration trusted.
-        return with_allowance(account_id, {"status": "success", "text": result.text.strip()})
+        return bob_payload(user_id, store_id, {"status": "success", "text": result.text.strip()})
     except Exception as exc:
         # Keep the reservation: connection loss does not prove the call was unbilled.
         raise HTTPException(status_code=502, detail="Transcription could not finish. Please try again.") from exc
@@ -382,12 +474,22 @@ async def transcribe_audio(request: Request, audio_file: UploadFile = File(...))
 @app.post("/api/v2/chat_with_bob")
 async def chat_with_bob(req: BobChatRequest, request: Request):
     """Handle conversational AI requests via Groq, incorporating rate limiting and strict JSON output formatting."""
-    account_id = require_bob_subscriber(request)
+    user_id = require_user(request)
+    store_id = billing.store_account_for_user(user_id)
+
+    def take_free_turn():
+        if store_id is None and not accounts.consume_free_chat(user_id):
+            raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE)
+
+    def reply(payload):
+        take_free_turn()
+        return bob_payload(user_id, store_id, payload)
+
     inventory = req.inventory or []
     candidates = list(enumerate(COCKTAILS_DB))
     if req.use_inventory:
         if not normalize_inventory(inventory):
-            return with_allowance(account_id, {
+            return reply({
                 "status": "success",
                 "bob_says": "Your cabinet is empty. Add the ingredients you have in My Cabinet, or turn off 'Use only my cabinet' to explore the full menu.",
                 "recommendation_status": "empty_inventory",
@@ -395,13 +497,13 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
         makeable_ids = {item["id"] for item in match_recipes(COCKTAILS_DB, inventory)["perfect_matches"]}
         candidates = [(recipe_id, recipe) for recipe_id, recipe in candidates if recipe_id in makeable_ids]
         if not candidates:
-            return with_allowance(account_id, {
+            return reply({
                 "status": "success",
                 "bob_says": "I don't have a complete recipe for what's in your cabinet yet. Check the missing ingredients in My Cabinet, add more supplies, or turn off 'Use only my cabinet' to explore the full menu.",
                 "recommendation_status": "no_available_recipes",
             })
     if not candidates:
-        return with_allowance(account_id, {
+        return reply({
             "status": "success",
             "bob_says": "The recipe catalog is unavailable right now. Please try again later.",
             "recommendation_status": "no_available_recipes",
@@ -461,9 +563,15 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
             reserved = billing.estimate_request_nano(GROQ_MODEL, prompt_characters, 512)
         except billing.UnknownModelPrice as exc:
             raise HTTPException(status_code=503, detail="Bob's model price is not configured, so chat is paused.") from exc
-        period_id = billing.try_reserve(account_id, reserved)
-        if not period_id:
-            raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
+        if store_id is None:
+            if groq_client is None:
+                raise HTTPException(status_code=503, detail="Bob's chat is unavailable right now. You can still browse recipes.")
+            take_free_turn()
+            period_id = None
+        else:
+            period_id = billing.try_reserve(store_id, reserved)
+            if not period_id:
+                raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
         try:
             response = await groq_client.chat.completions.create(
                 model=GROQ_MODEL,
@@ -479,8 +587,9 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
                     "reasoning_format": "hidden",
                 },
             )
-            actual = billing.usage_nano(GROQ_MODEL, getattr(response, "usage", None))
-            billing.settle(account_id, reserved, reserved if actual is None else actual, period_id)
+            if store_id is not None:
+                actual = billing.usage_nano(GROQ_MODEL, getattr(response, "usage", None))
+                billing.settle(store_id, reserved, reserved if actual is None else actual, period_id)
         except Exception:
             # A timeout may still incur provider charges; keep the reservation.
             # No automatic retries are allowed on paid provider calls.
@@ -507,14 +616,14 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
 
         matched = find_exact_recipe(candidates, rec_name)
         if rec_name.strip() and matched is None:
-            return with_allowance(account_id, {
+            return bob_payload(user_id, store_id, {
                 "status": "success",
                 "bob_says": "I couldn't verify that recommendation against the available menu. Try asking again, or pick a recipe from the library.",
                 "recommendation_status": "unavailable_recommendation",
             })
         if matched is not None:
             matched_id, matched_recipe = matched
-            return with_allowance(account_id, {
+            return bob_payload(user_id, store_id, {
                 "status": "success",
                 "bob_says": bob_comment.strip(),
                 "recipe_id": matched_id,
@@ -522,7 +631,7 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
                 "glass_type": matched_recipe.get("glass_type", "Standard"),
                 "recommendation_status": "recommended",
             })
-        return with_allowance(account_id, {
+        return bob_payload(user_id, store_id, {
             "status": "success",
             "bob_says": bob_comment.strip(),
             "recommendation_status": "no_recommendation",

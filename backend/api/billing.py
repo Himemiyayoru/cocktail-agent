@@ -1,6 +1,6 @@
 """Bob subscription ledger.
 
-The monthly AI allowance is $4.00; the subscription price is $4.99. Cost uses Groq's
+The monthly AI allowance is $2.00; the subscription price is $4.99. Cost uses Groq's
 published gpt-oss-20b rates. Cached input is rounded up from $0.0375 to $0.038
 per million tokens so the recorded cost is never below the provider bill.
 """
@@ -15,10 +15,10 @@ import time
 from hashlib import sha256
 
 MONTHLY_PRICE_USD = "4.99"
-MONTHLY_BUDGET_NANO = 4_000_000_000  # $4.00 shared by chat and voice
+MONTHLY_BUDGET_NANO = 2_000_000_000  # $2.00 internal cap shared by chat and voice
 PRODUCT_ID = "bob_monthly"
-PAYWALL_MESSAGE = "Bob is a $4.99 monthly subscription. Library, cabinet, recipes, and saved versions stay free."
-CAP_MESSAGE = "Your $4.00 monthly AI allowance has insufficient funds for this request. Chat and voice resume when your subscription renews."
+PAYWALL_MESSAGE = "Subscribe for $4.99/month to keep talking with Bob and get cocktail recommendations. The library, search, cabinet, and saved versions stay free."
+CAP_MESSAGE = "Bob's usage for this subscription period is used up. Chat and voice resume when the subscription renews."
 EXPIRED_MESSAGE = "Your Bob subscription has ended. Subscribe again to keep talking to Bob."
 
 # Nano-dollars (1e-9 USD) per token: uncached input, cached input, output.
@@ -106,7 +106,10 @@ def _connect():
         os.makedirs(directory, exist_ok=True)
     connection = sqlite3.connect(path, check_same_thread=False)
     connection.row_factory = sqlite3.Row
-    connection.execute("CREATE TABLE IF NOT EXISTS subscriptions (account_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS subscriptions (account_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, user_id TEXT)")
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(subscriptions)")}
+    if "user_id" not in columns:
+        connection.execute("ALTER TABLE subscriptions ADD COLUMN user_id TEXT")
     connection.execute("CREATE TABLE IF NOT EXISTS usage (account_id TEXT NOT NULL, period_id TEXT NOT NULL, spent_nano INTEGER NOT NULL, PRIMARY KEY (account_id, period_id))")
     connection.execute("CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
     connection.commit()
@@ -186,6 +189,25 @@ def access_state(token):
     if row is None or int(row["expires_at"]) <= now:
         return "expired", None
     return "active", account_id
+
+
+def link_to_user(store_account_id, user_id):
+    with _lock:
+        connection = _connect()
+        connection.execute("UPDATE subscriptions SET user_id = ? WHERE account_id = ?", (user_id, store_account_id))
+        connection.commit()
+
+
+def store_account_for_user(user_id):
+    with _lock:
+        connection = _connect()
+        row = connection.execute(
+            "SELECT account_id, expires_at FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC",
+            (user_id,),
+        ).fetchone()
+    if row is None or int(row["expires_at"]) <= int(time.time()):
+        return None
+    return row["account_id"]
 
 
 def authenticate(token):
@@ -284,9 +306,9 @@ def public_allowance(account_id):
             ).fetchone()
             spent = int(row["spent_nano"]) if row else 0
     spent_cents = 0 if spent <= 0 else (spent + 9_999_999) // 10_000_000
-    remaining_cents = max(0, 400 - spent_cents)
+    remaining_cents = max(0, 200 - spent_cents)
     return {
-        "budget_usd": "4.00",
+        "budget_usd": "2.00",
         "spent_usd": _format_usd(spent_cents),
         "remaining_usd": _format_usd(remaining_cents),
     }

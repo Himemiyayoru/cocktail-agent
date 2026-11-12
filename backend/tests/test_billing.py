@@ -68,17 +68,17 @@ class BillingTests(unittest.TestCase):
         billing.settle("account", 1_000, 400)
         self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.01")
         billing.activate_subscription("account", first_end + 30 * 24 * 3600)
-        self.assertEqual(billing.public_allowance("account")["remaining_usd"], "4.00")
+        self.assertEqual(billing.public_allowance("account")["remaining_usd"], "2.00")
         self.assertFalse(billing.try_reserve("account", billing.MONTHLY_BUDGET_NANO + 1))
 
     def test_four_dollar_limit_and_concurrent_reservations(self):
         from concurrent.futures import ThreadPoolExecutor
         billing.activate_subscription("account", int(time.time()) + 1000)
-        self.assertEqual(billing.MONTHLY_BUDGET_NANO, 4_000_000_000)
+        self.assertEqual(billing.MONTHLY_BUDGET_NANO, 2_000_000_000)
         self.assertEqual(billing.MONTHLY_PRICE_USD, "4.99")
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(lambda _: billing.try_reserve("account", 1_000_000_000), range(8)))
-        self.assertEqual(sum(bool(result) for result in results), 4)
+        self.assertEqual(sum(bool(result) for result in results), 2)
         self.assertFalse(billing.try_reserve("account", 1))
         self.assertEqual(billing.public_allowance("account")["remaining_usd"], "0.00")
 
@@ -119,7 +119,7 @@ class BillingTests(unittest.TestCase):
             billing._connection.close()
             billing._connection = None
             self.assertEqual(billing.authenticate(token), "persistent-account")
-            self.assertEqual(billing.public_allowance("persistent-account")["remaining_usd"], "3.50")
+            self.assertEqual(billing.public_allowance("persistent-account")["remaining_usd"], "1.50")
 
     def test_expired_and_tampered_tokens_are_rejected(self):
         import sqlite3
@@ -132,6 +132,18 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(billing.access_state(live), ("expired", None))
         self.assertIsNone(billing.authenticate(live))
         self.assertIsNone(billing.authenticate(live[:-1] + ("0" if live[-1] != "0" else "1")))
+
+    def test_deleting_an_account_does_not_refill_free_chats(self):
+        import accounts
+        token, info = accounts.register_email("person@example.com", "password1")
+        user_id = accounts.require_user(token)
+        self.assertEqual(info["free_chats_remaining"], 3)
+        for _ in range(3):
+            self.assertTrue(accounts.consume_free_chat(user_id))
+        self.assertFalse(accounts.consume_free_chat(user_id))
+        accounts.delete_account(user_id)
+        _, again = accounts.register_email("person@example.com", "password1")
+        self.assertEqual(again["free_chats_remaining"], 0)
 
 
 class ReceiptTests(unittest.TestCase):

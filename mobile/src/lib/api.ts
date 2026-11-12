@@ -1,5 +1,5 @@
 // Expo substitutes this public URL at build time. Never put credentials here.
-export const API_BASE = (process.env.EXPO_PUBLIC_API_URL || 'https://bobs-special-blend.onrender.com').replace(/\/$/, '');
+export const API_BASE = (process.env.EXPO_PUBLIC_API_URL || 'https://bob-ai-backend.onrender.com').replace(/\/$/, '');
 
 export async function apiRequest<T>(path: string, options: RequestInit = {}, timeoutMs = 15000): Promise<T> {
   const controller = new AbortController();
