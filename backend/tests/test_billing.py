@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import sys
 from pathlib import Path
@@ -44,14 +43,16 @@ class BillingTests(unittest.TestCase):
         with self.assertRaises(billing.UnknownModelPrice):
             billing.token_cost_nano("unknown-model", 1, 0, 0)
 
-    def test_allowance_resets_when_the_subscription_period_changes(self):
+    def test_renewal_retains_monthly_spend_until_both_limits_reset(self):
         first_end = int(time.time()) + 1000
-        billing.activate_subscription("account", first_end)
+        billing.activate_subscription("account", first_end, transaction_id="first")
         reservation = billing.reserve_ai("account", None, 1_000)
         billing.settle_ai(reservation, 400)
         self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.01")
-        billing.activate_subscription("account", first_end + 30 * 24 * 3600)
-        self.assertEqual(billing.public_allowance("account")["remaining_usd"], "2.00")
+        billing.activate_subscription("account", first_end + 30 * 24 * 3600, transaction_id="second")
+        self.assertEqual(billing.public_allowance("account")["remaining_usd"], "1.99")
+        with patch.object(billing, "_month", return_value="2120-01"):
+            self.assertEqual(billing.public_allowance("account")["remaining_usd"], "2.00")
         with self.assertRaises(billing.BudgetExceeded):
             billing.reserve_ai("account", None, billing.MONTHLY_BUDGET_NANO + 1)
 
@@ -75,15 +76,15 @@ class BillingTests(unittest.TestCase):
 
     def test_settlement_stays_in_original_period_after_renewal(self):
         end = int(time.time()) + 1000
-        billing.activate_subscription("account", end)
-        period = str(end)
+        billing.activate_subscription("account", end, transaction_id="a")
+        period = billing._period_id("account")
         reservation = billing.reserve_ai("account", None, 100_000_000)
-        billing.activate_subscription("account", end + 30 * 86400)
+        billing.activate_subscription("account", end + 30 * 86400, transaction_id="b")
         billing.settle_ai(reservation, 20_000_000)
-        self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.00")
+        self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.02")
         # Replaying an old receipt cannot switch the ledger back.
-        billing.activate_subscription("account", end)
-        self.assertEqual(billing._period_id("account"), str(end + 30 * 86400))
+        billing.activate_subscription("account", end, transaction_id="a")
+        self.assertEqual(billing._period_id("account"), "paid:b")
         row = billing._connect().execute("SELECT spent_nano FROM usage WHERE period_id = ?", (period,)).fetchone()
         self.assertEqual(row["spent_nano"], 20_000_000)
 
@@ -151,12 +152,13 @@ class ReceiptTests(unittest.TestCase):
 
     def test_apple_transaction_requires_verified_product_and_unexpired_date(self):
         info = SimpleNamespace(bundleId=store_receipts.BUNDLE_ID, productId=store_receipts.PRODUCT_ID,
-                               expiresDate=8000000, originalTransactionId="1000001", revocationDate=None)
+                               expiresDate=8000000, originalTransactionId="1000001", revocationDate=None,
+                               transactionId="123", purchaseDate=1)
         with patch.object(store_receipts, "_verified_transaction", return_value=(info, False)) as decode:
-            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios:1000001", 8000))
+            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios:1000001", 8000, "123", 1))
             decode.assert_called_once_with("a.b.c")
             decode.return_value = (info, True)
-            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios-sandbox:1000001", 8000))
+            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios-sandbox:1000001", 8000, "123", 1))
             for key, value in (("bundleId", "other"), ("productId", "other"), ("expiresDate", 1),
                                ("revocationDate", 1), ("originalTransactionId", None), ("isUpgraded", True)):
                 original = getattr(info, key, None)
@@ -186,18 +188,20 @@ class ReceiptTests(unittest.TestCase):
             "lineItems": [{"productId": "bob_monthly", "expiryTime": "2031-05-01T00:00:00Z",
                            "latestSuccessfulOrderId": "GPA.123..5"}],
         }
-        account, _ = store_receipts.parse_google_subscription(payload, "bob_monthly", 1)
+        account, _, tx, _ = store_receipts.parse_google_subscription(payload, "bob_monthly", 1)
         self.assertEqual(account, "android-sandbox:GPA.123")
+        self.assertEqual(tx, "GPA.123..5")
 
     def test_google_subscription_uses_the_base_order_for_renewals(self):
         expiry = (datetime.now(timezone.utc) + timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        account, expires = store_receipts.parse_google_subscription({
+        account, expires, tx, _ = store_receipts.parse_google_subscription({
             "subscriptionState": "SUBSCRIPTION_STATE_CANCELED",
             "latestOrderId": "GPA.1234-5678-9012-34567..1",
             "lineItems": [{"productId": "bob_monthly", "expiryTime": expiry}],
         }, "bob_monthly", int(time.time() * 1000))
         self.assertEqual(account, "android:GPA.1234-5678-9012-34567")
         self.assertGreater(expires, int(time.time()))
+        self.assertIsNone(tx)
         with self.assertRaises(store_receipts.InvalidReceipt):
             store_receipts.parse_google_subscription({
                 "subscriptionState": "SUBSCRIPTION_STATE_ON_HOLD",

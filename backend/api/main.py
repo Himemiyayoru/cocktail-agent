@@ -419,8 +419,12 @@ def renew_bob_subscription(req: BobSubscriptionRequest, request: Request):
 def _apply_verified_purchase(req, request, *, renewal_only):
     user_id = require_user(request)
     try:
-        account_id, expires_at = store_receipts.verify(req.platform, req.product_id, req.purchase_token)
-        billing.activate_subscription(account_id, expires_at, user_id=user_id, renewal_only=renewal_only)
+        receipt = store_receipts.verify(req.platform, req.product_id, req.purchase_token)
+        account_id = receipt.account_id
+        billing.activate_subscription(
+            account_id, receipt.expires_at, user_id=user_id, renewal_only=renewal_only,
+            transaction_id=receipt.transaction_id, purchased_ms=receipt.purchased_ms,
+        )
     except billing.SubscriptionConflict as exc:
         raise HTTPException(
             status_code=409,

@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from typing import NamedTuple, Optional
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -37,6 +38,14 @@ class BillingNotConfigured(Exception):
 
 class InvalidReceipt(Exception):
     pass
+
+
+class VerifiedSubscription(NamedTuple):
+    """Only populated by the store verifier, never by the requesting client."""
+    account_id: str
+    expires_at: int
+    transaction_id: Optional[str] = None
+    purchased_ms: Optional[int] = None
 
 
 def verify(platform, product_id, purchase_token):
@@ -132,12 +141,16 @@ def verify_apple(jws, now_ms=None):
     try:
         expires_ms = int(info.expiresDate)
         account = str(info.originalTransactionId or "")
-    except (ValueError, TypeError) as exc:
+        transaction = str(getattr(info, "transactionId", None) or "").strip()
+        purchased_ms = int(getattr(info, "purchaseDate", None) or 0)
+    except (ValueError, TypeError, AttributeError) as exc:
         raise InvalidReceipt("Apple subscription details are missing") from exc
     if not account or expires_ms <= now_ms:
         raise InvalidReceipt("Apple subscription is not active")
     prefix = "ios-sandbox" if sandbox else "ios"
-    return f"{prefix}:{account}", expires_ms // 1000
+    # An extended entitlement alone is not evidence of a second paid period.
+    return VerifiedSubscription(f"{prefix}:{account}", expires_ms // 1000,
+                                transaction or None, purchased_ms or None)
 
 
 def parse_google_subscription(payload, product_id, now_ms):
@@ -147,7 +160,10 @@ def parse_google_subscription(payload, product_id, now_ms):
     if matched is None:
         raise InvalidReceipt("Google Play subscription is for a different product")
     expiry = matched.get("expiryTime")
-    order_id = str(matched.get("latestSuccessfulOrderId") or payload.get("latestOrderId") or "")
+    successful = str(matched.get("latestSuccessfulOrderId") or "").strip()
+    # The deprecated latestOrderId may describe an unsuccessful attempt. It
+    # can locate an old entitlement but it must never be used to refresh funds.
+    order_id = successful or str(payload.get("latestOrderId") or "")
     base_order = order_id.split("..", 1)[0]
     if not expiry or not base_order:
         raise InvalidReceipt("Google Play subscription is missing its period")
@@ -160,7 +176,9 @@ def parse_google_subscription(payload, product_id, now_ms):
         raise InvalidReceipt("Google Play subscription is not active")
     # Play represents test purchases by the presence of an empty object.
     prefix = "android-sandbox" if payload.get("testPurchase") is not None else "android"
-    return f"{prefix}:{base_order}", expires_ms // 1000
+    if payload.get("subscriptionState") == "SUBSCRIPTION_STATE_IN_GRACE_PERIOD":
+        successful = ""
+    return VerifiedSubscription(f"{prefix}:{base_order}", expires_ms // 1000, successful or None)
 
 
 def _google_account_info():

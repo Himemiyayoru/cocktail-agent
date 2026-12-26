@@ -98,9 +98,12 @@ provider on the server and the matching mobile build flag.
 The monthly product is `bob_monthly` (USD 4.99 in the US). Check the localized
 monthly price in the store before payment. Restore purchases while signed into
 the original Bob account. An account can hold overlapping store receipts but
-has only one USD 2.00 AI allowance across active subscriptions. Each verified
-renewal starts a new store period. The paid pool scales as USD 2.00 times the
-number of distinct active paid members. Members cannot use each other's balance.
+has only one AI allowance across active subscriptions. The account is limited
+to USD 2.00 per paid period and USD 2.00 per UTC calendar month. Requests must
+fit both limits. A verified new payment starts a new paid period. Extending an
+expiry date during a billing grace period does not grant a new allowance.
+The paid pool scales as USD 2.00 times the number of distinct active paid
+members. Members cannot use each other's balance.
 
 Free users and sandbox purchases share a separate USD 3.00 pool per UTC
 calendar month. Test renewals do not replenish the pool or increase paid

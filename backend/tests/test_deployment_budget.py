@@ -101,7 +101,7 @@ class BudgetTests(unittest.TestCase):
         payload = {"platform": "ios", "product_id": "bob_monthly", "purchase_token": "receipt"}
         path = "/api/v2/bob/subscription/renew"
         self.assertEqual(self.client.get("/api/v2/account", headers=first).json()["renewable_stores"], [])
-        with patch.object(self.main.store_receipts, "verify", return_value=("ios:123", int(time.time()) + 500)):
+        with patch.object(self.main.store_receipts, "verify", return_value=self.main.store_receipts.VerifiedSubscription("ios:123", int(time.time()) + 500)):
             self.assertEqual(self.client.post(path, headers=first, json=payload).status_code, 409)
             billing.activate_subscription("ios:123", int(time.time()) + 200, member)
             with billing._connect() as db:
@@ -244,11 +244,12 @@ class BudgetTests(unittest.TestCase):
         self.assertTrue(billing.paid_budget_available(1))
 
     @patch.dict(os.environ, {"BOB_BUDGET_SCOPE": "trial"})
-    def test_store_overlap_does_not_stack_and_renewal_does_not_starve_other_member(self):
+    @patch.object(billing, "_month", return_value="2026-12")
+    def test_store_overlap_does_not_stack_and_renewal_does_not_starve_other_member(self, _month):
         _, first = self.register()
         _, second = self.register("second@example.com")
         end = int(time.time()) + 600
-        billing.activate_subscription("ios:1", end, first)
+        billing.activate_subscription("ios:1", end, first, transaction_id="order-1")
         billing.activate_subscription("android:1", end, first)
         billing.activate_subscription("ios:2", end + 30 * 86400, second)
         self.assertEqual(billing.active_member_budget()["limit_nano"], 4_000_000_000)
@@ -264,9 +265,11 @@ class BudgetTests(unittest.TestCase):
         with patch.object(billing.time, "time", return_value=end + 1):
             self.assertEqual(billing.active_member_budget()["limit_nano"], 2_000_000_000)
             billing.reserve_ai("ios:2", second, 2_000_000_000)
-            billing.activate_subscription("ios:1", end + 30 * 86400, first)
+            billing.activate_subscription("ios:1", end + 30 * 86400, first, transaction_id="order-2")
             self.assertEqual(billing.active_member_budget()["limit_nano"], 4_000_000_000)
-            billing.reserve_ai("ios:1", first, 2_000_000_000)
+            billing.reserve_ai("ios:1", first, 500_000_000)
+            with self.assertRaises(billing.BudgetExceeded):
+                billing.reserve_ai("ios:1", first, 1)
             with self.assertRaises(billing.BudgetExceeded):
                 billing.reserve_ai("ios:2", second, 1)
 
@@ -291,6 +294,98 @@ class BudgetTests(unittest.TestCase):
         billing.activate_subscription("ios:paid", expiry, paying)
         billing.reserve_ai("ios:paid", paying, 2_000_000_000)
         self.assertEqual(billing.active_member_budget()["active_members"], 1)
+
+    @patch.dict(os.environ, {"BOB_BUDGET_SCOPE": "trial"})
+    def test_google_grace_defer_and_old_receipt_never_refill_paid_period(self):
+        _, uid = self.register()
+        android = self.main.store_receipts
+        expiry = int(time.time()) + 86400
+        def verify(days, success, state="ACTIVE"):
+            line = {"productId": "bob_monthly", "expiryTime": time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry + days * 86400))}
+            if success:
+                line["latestSuccessfulOrderId"] = success
+            receipt = android.parse_google_subscription({
+                "subscriptionState": "SUBSCRIPTION_STATE_" + state,
+                "latestOrderId": "GPA.42..99", "lineItems": [line],
+            }, "bob_monthly", int(time.time() * 1000))
+            billing.activate_subscription(receipt.account_id, receipt.expires_at, uid,
+                                          transaction_id=receipt.transaction_id)
+        with patch.object(billing, "_month", return_value="2026-12"):
+            verify(0, "GPA.42")
+            billing.reserve_ai("android:GPA.42", uid, 2_000_000_000)
+        with patch.object(billing, "_month", return_value="2027-01"):
+            verify(1, "GPA.42..0", "IN_GRACE_PERIOD")
+            verify(2, None)
+            verify(3, "GPA.42")
+            with self.assertRaises(billing.BudgetExceeded):
+                billing.reserve_ai("android:GPA.42", uid, 1)
+            verify(30, "GPA.42..0")
+            billing.reserve_ai("android:GPA.42", uid, 100_000_000)
+            verify(30, "GPA.42..0")
+            verify(31, "GPA.42")
+            self.assertEqual(billing._period_id("android:GPA.42"), "paid:GPA.42..0")
+            self.assertEqual(billing.public_allowance("android:GPA.42")["remaining_usd"], "1.90")
+
+    @patch.dict(os.environ, {"BOB_BUDGET_SCOPE": "trial"})
+    def test_apple_extension_keeps_debits_after_month_rollover_and_successful_renewal(self):
+        headers, uid = self.register()
+        module = self.main.store_receipts
+        now = int(time.time())
+        def submit(days, transaction, purchased):
+            info = NS(bundleId=module.BUNDLE_ID, productId=module.PRODUCT_ID,
+                      revocationDate=None, originalTransactionId="42", transactionId=transaction,
+                      purchaseDate=purchased * 1000, expiresDate=(now + days * 86400) * 1000)
+            with patch.object(module, "_verified_transaction", return_value=(info, False)):
+                result = self.client.post("/api/v2/bob/subscription", headers=headers, json={
+                    "platform": "ios", "product_id": module.PRODUCT_ID, "purchase_token": "a.b.c"})
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()["remaining_usd"]
+        with patch.object(billing, "_month", return_value="2026-12"):
+            submit(1, "tx1", now - 86400)
+            first = billing.reserve_ai("ios:42", uid, 1_700_000_000)
+        with patch.object(billing, "_month", return_value="2027-01"):
+            self.assertEqual(submit(2, "tx1", now - 86400), "0.30")
+            billing.settle_ai(first, 1_500_000_000)
+            self.assertEqual(submit(3, "tx1", now - 86400), "0.50")
+            billing.reserve_ai("ios:42", uid, 500_000_000)
+            self.assertEqual(submit(32, "tx2", now), "1.50")
+            self.assertEqual(submit(33, "tx1", now - 86400), "1.50")
+            def reserve(_):
+                try:
+                    return billing.reserve_ai("ios:42", uid, 500_000_000)
+                except billing.BudgetExceeded:
+                    return None
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                self.assertEqual(sum(bool(x) for x in pool.map(reserve, range(8))), 3)
+            self.assertEqual(self.spent("2026-12"), 1_500_000_000)
+            self.assertEqual(self.spent("2027-01"), 2_000_000_000)
+            self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "0.00")
+        with patch.object(billing, "_month", return_value="2027-02"):
+            self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "0.50")
+
+    @patch.dict(os.environ, {"BOB_BUDGET_SCOPE": "trial"})
+    def test_pre_upgrade_ledger_migrates_once_without_restoring_spent_budget(self):
+        end = int(time.time()) + 3600
+        conn = sqlite3.connect(self.path)
+        with conn:
+            conn.execute("CREATE TABLE subscriptions(account_id TEXT PRIMARY KEY, expires_at INTEGER, user_id TEXT)")
+            conn.execute("INSERT INTO subscriptions VALUES ('ios:42', ?, NULL)", (end,))
+            conn.execute("CREATE TABLE usage(account_id TEXT, period_id TEXT, spent_nano INTEGER, PRIMARY KEY(account_id, period_id))")
+            conn.execute("INSERT INTO usage VALUES ('ios:42', ?, 1200000000)", (str(end),))
+        conn.close()
+        billing.activate_subscription("ios:42", end + 600, transaction_id="prior")
+        self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "0.80")
+        self.close_db()
+        billing.activate_subscription("ios:42", end + 30 * 86400, transaction_id="next")
+        self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "0.80")
+        with self.assertRaises(billing.BudgetExceeded):
+            billing.reserve_ai("ios:42", None, 800_000_001)
+        billing.reserve_ai("ios:42", None, 800_000_000)
+        self.close_db()
+        self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "0.00")
+        with patch.object(billing, "_month", return_value="2120-01"):
+            self.assertEqual(billing.public_allowance("ios:42")["remaining_usd"], "1.20")
 
     def test_utc_month_rollover_and_idempotent_settlement(self):
         billing.activate_subscription("a", int(time.time()) + 3600)
@@ -318,7 +413,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.ask(legacy_headers).status_code, 200)
         headers, owner = self.register()
         other, _ = self.register("other@example.com")
-        with patch.object(self.main.store_receipts, "verify", return_value=("legacy", expiry)):
+        with patch.object(self.main.store_receipts, "verify", return_value=self.main.store_receipts.VerifiedSubscription("legacy", expiry)):
             receipt = {"platform": "ios", "product_id": "bob_monthly", "purchase_token": "mock"}
             path = "/api/v2/bob/subscription"
             self.assertEqual(self.client.post(path, headers=headers, json=receipt).status_code, 200)
