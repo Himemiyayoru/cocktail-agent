@@ -1,15 +1,12 @@
-import base64
-import json
 import os
 import tempfile
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, utils
-from cryptography.x509.oid import NameOID
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import sys
 from pathlib import Path
@@ -19,29 +16,15 @@ import billing
 import store_receipts
 
 
-def certificate(subject_key, issuer_key, subject, issuer, ca=False):
-    now = datetime.now(timezone.utc)
-    builder = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(subject_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=2))
-    )
-    if ca:
-        builder = builder.add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-    return builder.sign(issuer_key, hashes.SHA256())
-
-
 class BillingTests(unittest.TestCase):
     def setUp(self):
         handle = tempfile.NamedTemporaryFile(prefix="bob-unit-", suffix=".sqlite", delete=False)
         handle.close()
         self.database = handle.name
-        os.environ["BOB_BILLING_DB"] = self.database
-        os.environ["BILLING_TOKEN_SECRET"] = "unit-secret"
+        env = patch.dict(os.environ, {"BOB_BILLING_DB": self.database, "BILLING_TOKEN_SECRET": "unit-secret",
+                                      "BOB_GLOBAL_MONTHLY_USD": "3.00", "RENDER": "false"})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         if billing._connection is not None:
@@ -52,10 +35,10 @@ class BillingTests(unittest.TestCase):
             os.remove(self.database)
 
     def test_published_prices_cannot_record_more_than_the_subscription(self):
-        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 1_000_000, 0, 0), 75_000_000)
-        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 1_000_000, 1_000_000, 0), 38_000_000)
-        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 0, 0, 1_000_000), 300_000_000)
-        output_tokens = billing.MONTHLY_BUDGET_NANO // 300
+        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 1_000_000, 0, 0), 170_000_000)
+        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 1_000_000, 1_000_000, 0), 90_000_000)
+        self.assertEqual(billing.token_cost_nano("openai/gpt-oss-20b", 0, 0, 1_000_000), 360_000_000)
+        output_tokens = billing.MONTHLY_BUDGET_NANO // 360
         self.assertLessEqual(billing.token_cost_nano("openai/gpt-oss-20b", 0, 0, output_tokens), billing.MONTHLY_BUDGET_NANO)
         self.assertGreater(billing.token_cost_nano("openai/gpt-oss-20b", 0, 0, output_tokens + 1), billing.MONTHLY_BUDGET_NANO)
         with self.assertRaises(billing.UnknownModelPrice):
@@ -64,30 +47,39 @@ class BillingTests(unittest.TestCase):
     def test_allowance_resets_when_the_subscription_period_changes(self):
         first_end = int(time.time()) + 1000
         billing.activate_subscription("account", first_end)
-        self.assertTrue(billing.try_reserve("account", 1_000))
-        billing.settle("account", 1_000, 400)
+        reservation = billing.reserve_ai("account", None, 1_000)
+        billing.settle_ai(reservation, 400)
         self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.01")
         billing.activate_subscription("account", first_end + 30 * 24 * 3600)
         self.assertEqual(billing.public_allowance("account")["remaining_usd"], "2.00")
-        self.assertFalse(billing.try_reserve("account", billing.MONTHLY_BUDGET_NANO + 1))
+        with self.assertRaises(billing.BudgetExceeded):
+            billing.reserve_ai("account", None, billing.MONTHLY_BUDGET_NANO + 1)
 
-    def test_four_dollar_limit_and_concurrent_reservations(self):
+    def test_subscription_limit_and_concurrent_reservations(self):
         from concurrent.futures import ThreadPoolExecutor
         billing.activate_subscription("account", int(time.time()) + 1000)
         self.assertEqual(billing.MONTHLY_BUDGET_NANO, 2_000_000_000)
         self.assertEqual(billing.MONTHLY_PRICE_USD, "4.99")
+        def reserve(_):
+            try:
+                return billing.reserve_ai("account", None, 1_000_000_000)
+            except billing.BudgetExceeded:
+                return False
+
         with ThreadPoolExecutor(max_workers=8) as pool:
-            results = list(pool.map(lambda _: billing.try_reserve("account", 1_000_000_000), range(8)))
+            results = list(pool.map(reserve, range(8)))
         self.assertEqual(sum(bool(result) for result in results), 2)
-        self.assertFalse(billing.try_reserve("account", 1))
+        with self.assertRaises(billing.BudgetExceeded):
+            billing.reserve_ai("account", None, 1)
         self.assertEqual(billing.public_allowance("account")["remaining_usd"], "0.00")
 
     def test_settlement_stays_in_original_period_after_renewal(self):
         end = int(time.time()) + 1000
         billing.activate_subscription("account", end)
-        period = billing.try_reserve("account", 100_000_000)
+        period = str(end)
+        reservation = billing.reserve_ai("account", None, 100_000_000)
         billing.activate_subscription("account", end + 30 * 86400)
-        billing.settle("account", 100_000_000, 20_000_000, period)
+        billing.settle_ai(reservation, 20_000_000)
         self.assertEqual(billing.public_allowance("account")["spent_usd"], "0.00")
         # Replaying an old receipt cannot switch the ledger back.
         billing.activate_subscription("account", end)
@@ -114,8 +106,8 @@ class BillingTests(unittest.TestCase):
         from unittest.mock import patch
         with patch.dict(os.environ, {"BILLING_TOKEN_SECRET": ""}):
             token = billing.activate_subscription("persistent-account", int(time.time()) + 1000)
-            period = billing.try_reserve("persistent-account", 1_000_000_000)
-            billing.settle("persistent-account", 1_000_000_000, 500_000_000, period)
+            reservation = billing.reserve_ai("persistent-account", None, 1_000_000_000)
+            billing.settle_ai(reservation, 500_000_000)
             billing._connection.close()
             billing._connection = None
             self.assertEqual(billing.authenticate(token), "persistent-account")
@@ -147,35 +139,55 @@ class BillingTests(unittest.TestCase):
 
 
 class ReceiptTests(unittest.TestCase):
-    def test_apple_transaction_must_chain_to_the_configured_root(self):
-        root_key = ec.generate_private_key(ec.SECP256R1())
-        middle_key = ec.generate_private_key(ec.SECP256R1())
-        leaf_key = ec.generate_private_key(ec.SECP256R1())
-        root_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "root")])
-        middle_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "middle")])
-        leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "leaf")])
-        root = certificate(root_key, root_key, root_name, root_name, ca=True)
-        middle = certificate(middle_key, root_key, middle_name, root_name, ca=True)
-        leaf = certificate(leaf_key, middle_key, leaf_name, middle_name)
-        payload = {
-            "bundleId": store_receipts.BUNDLE_ID,
-            "productId": store_receipts.PRODUCT_ID,
-            "originalTransactionId": "1000001",
-            "expiresDate": int((time.time() + 3600) * 1000),
-        }
-        header = {"alg": "ES256", "x5c": [
-            base64.b64encode(leaf.public_bytes(serialization.Encoding.DER)).decode(),
-            base64.b64encode(middle.public_bytes(serialization.Encoding.DER)).decode(),
-        ]}
-        signing_input = f"{b64(header)}.{b64(payload)}".encode()
-        raw = dss_raw(leaf_key.sign(signing_input, ec.ECDSA(hashes.SHA256())))
-        jws = signing_input.decode() + "." + b64_bytes(raw)
-        account, expires = store_receipts.verify_apple(jws, root.public_bytes(serialization.Encoding.DER), int(time.time() * 1000))
-        self.assertEqual(account, "ios:1000001")
-        self.assertGreater(expires, int(time.time()))
-        other_root = certificate(ec.generate_private_key(ec.SECP256R1()), root_key, root_name, root_name, ca=True)
+    def test_apple_root_and_store_identity(self):
+        import hashlib
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(hashlib.sha256(store_receipts._apple_root_der()).hexdigest(),
+                             "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179")
+            self.assertFalse(store_receipts.configured("android"))
+        with patch.dict(os.environ, {"APPLE_ROOT_CA_PATH": "path-that-does-not-exist"}):
+            with self.assertRaises(store_receipts.BillingNotConfigured):
+                store_receipts._apple_root_der()
+
+    def test_apple_transaction_requires_verified_product_and_unexpired_date(self):
+        info = SimpleNamespace(bundleId=store_receipts.BUNDLE_ID, productId=store_receipts.PRODUCT_ID,
+                               expiresDate=8000000, originalTransactionId="1000001", revocationDate=None)
+        with patch.object(store_receipts, "_verified_transaction", return_value=(info, False)) as decode:
+            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios:1000001", 8000))
+            decode.assert_called_once_with("a.b.c")
+            decode.return_value = (info, True)
+            self.assertEqual(store_receipts.verify_apple("a.b.c", now_ms=1), ("ios-sandbox:1000001", 8000))
+            for key, value in (("bundleId", "other"), ("productId", "other"), ("expiresDate", 1),
+                               ("revocationDate", 1), ("originalTransactionId", None), ("isUpgraded", True)):
+                original = getattr(info, key, None)
+                setattr(info, key, value)
+                with self.subTest(key=key), self.assertRaises(store_receipts.InvalidReceipt):
+                    store_receipts.verify_apple("a.b.c", now_ms=2)
+                setattr(info, key, original)
+
+    def test_apple_transaction_requires_apple_verification(self):
+        with patch.object(store_receipts, "_verified_transaction", side_effect=store_receipts.InvalidReceipt()):
+            with self.assertRaises(store_receipts.InvalidReceipt):
+                store_receipts.verify_apple("a.b.c")
         with self.assertRaises(store_receipts.InvalidReceipt):
-            store_receipts.verify_apple(jws, other_root.public_bytes(serialization.Encoding.DER))
+            store_receipts.verify_apple("not-a-transaction")
+
+    def test_apple_sdk_when_installed_rejects_untrusted_transactions(self):
+        from importlib.util import find_spec
+        if find_spec("appstoreserverlibrary") is None:
+            self.skipTest("Apple Server Library is not installed on this host")
+        self.assertTrue(store_receipts.configured("ios"))
+        with self.assertRaises(store_receipts.InvalidReceipt):
+            store_receipts.verify_apple("e30.e30.e30")
+
+    def test_play_test_purchase_does_not_issue_a_revenue_subscription(self):
+        payload = {
+            "subscriptionState": "SUBSCRIPTION_STATE_ACTIVE", "testPurchase": {},
+            "lineItems": [{"productId": "bob_monthly", "expiryTime": "2031-05-01T00:00:00Z",
+                           "latestSuccessfulOrderId": "GPA.123..5"}],
+        }
+        account, _ = store_receipts.parse_google_subscription(payload, "bob_monthly", 1)
+        self.assertEqual(account, "android-sandbox:GPA.123")
 
     def test_google_subscription_uses_the_base_order_for_renewals(self):
         expiry = (datetime.now(timezone.utc) + timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -192,19 +204,6 @@ class ReceiptTests(unittest.TestCase):
                 "latestOrderId": "GPA.1",
                 "lineItems": [{"productId": "bob_monthly", "expiryTime": expiry}],
             }, "bob_monthly", int(time.time() * 1000))
-
-
-def b64(value):
-    return b64_bytes(json.dumps(value, separators=(",", ":")).encode())
-
-
-def b64_bytes(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-
-def dss_raw(signature):
-    r, s = utils.decode_dss_signature(signature)
-    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
 if __name__ == "__main__":

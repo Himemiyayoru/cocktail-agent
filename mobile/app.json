@@ -12,11 +12,13 @@
       "supportsTablet": true,
       "icon": "./assets/images/icon.png",
       "infoPlist": {
-        "NSMicrophoneUsageDescription": "Allow Bob's Special Blend to use the microphone so you can talk to Bob.",
+        "NSMicrophoneUsageDescription": "Hold the microphone to dictate a draft for Bob. Audio stays on this device.",
+        "NSSpeechRecognitionUsageDescription": "Turn speech into an editable draft on this device. Only the text you choose to send goes to Bob.",
         "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
+      "permissions": ["android.permission.RECORD_AUDIO"],
       "adaptiveIcon": {
         "backgroundColor": "#000000",
         "foregroundImage": "./assets/images/icon.png"

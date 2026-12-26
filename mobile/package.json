@@ -11,7 +11,7 @@
     "lint": "expo lint",
     "reset-project": "node ./scripts/reset-project.js",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.*",
+    "test": "node --test tests/*.test.* modules/bob-speech/speech.test.cjs",
     "sync-recipes": "node scripts/sync-recipes.cjs"
   },
   "dependencies": {

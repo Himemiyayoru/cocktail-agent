@@ -7,6 +7,9 @@ path trusts the phone's claim by itself.
 
 import base64
 import json
+import hashlib
+from functools import lru_cache
+from pathlib import Path
 import os
 import time
 import urllib.error
@@ -15,9 +18,8 @@ import urllib.request
 from datetime import datetime, timezone
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding, utils
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 PRODUCT_ID = "bob_monthly"
 BUNDLE_ID = os.getenv("APPLE_BUNDLE_ID", "com.bob.specialblend")
@@ -51,76 +53,91 @@ def _b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def _b64url_decode(data):
-    padding_chars = "=" * (-len(data) % 4)
-    return base64.urlsafe_b64decode(data + padding_chars)
+# Apple's public G3 root, available at https://www.apple.com/certificateauthority/
+# Pin the shipped certificate. An explicit path is an operator-managed trust root.
+_G3_FINGERPRINT = "63343abfb89a6a03ebb57e9b3f5fa7be7c4f5c756f3017b3a8c488c3653e9179"
 
 
 def _apple_root_der():
-    path = os.getenv("APPLE_ROOT_CA_PATH") or os.path.join(os.path.dirname(__file__), "certs", "AppleRootCA-G3.cer")
-    if not os.path.isfile(path):
-        raise BillingNotConfigured("Apple receipt verification is not configured.")
-    with open(path, "rb") as handle:
-        return handle.read()
-
-
-def _verify_signed_by(child, parent):
-    public_key = parent.public_key()
-    if isinstance(public_key, ec.EllipticCurvePublicKey):
-        public_key.verify(child.signature, child.tbs_certificate_bytes, ec.ECDSA(child.signature_hash_algorithm))
-        return
-    public_key.verify(child.signature, child.tbs_certificate_bytes, padding.PKCS1v15(), child.signature_hash_algorithm)
-
-
-def _verify_certificate_chain(certificates, root):
-    chain = certificates + [root]
-    now = datetime.now(timezone.utc)
-    for certificate in chain:
-        if certificate.not_valid_before_utc > now or certificate.not_valid_after_utc < now:
-            raise InvalidReceipt("expired store certificate")
-    for child, parent in zip(chain, chain[1:]):
-        _verify_signed_by(child, parent)
-
-
-def verify_apple(jws, root_der=None, now_ms=None):
-    root_der = root_der if root_der is not None else _apple_root_der()
-    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    parts = (jws or "").split(".")
-    if len(parts) != 3:
-        raise InvalidReceipt("unreadable Apple transaction")
+    custom = os.getenv("APPLE_ROOT_CA_PATH")
+    path = Path(custom) if custom else Path(__file__).with_name("certs") / "AppleRootCA-G3.pem"
     try:
-        header = json.loads(_b64url_decode(parts[0]))
-        payload = json.loads(_b64url_decode(parts[1]))
-        signature = _b64url_decode(parts[2])
-        certificates = [x509.load_der_x509_certificate(base64.b64decode(item)) for item in header["x5c"]]
-        root = x509.load_der_x509_certificate(root_der)
-    except (KeyError, ValueError, json.JSONDecodeError, TypeError) as exc:
-        raise InvalidReceipt("unreadable Apple transaction") from exc
-    if header.get("alg") != "ES256" or len(certificates) < 1 or len(signature) != 64:
-        raise InvalidReceipt("unreadable Apple transaction")
+        data = path.read_bytes()
+        root = (x509.load_pem_x509_certificate(data) if b"-----BEGIN CERTIFICATE-----" in data
+                else x509.load_der_x509_certificate(data))
+        data = root.public_bytes(serialization.Encoding.DER)
+        if not custom and hashlib.sha256(data).hexdigest() != _G3_FINGERPRINT:
+            raise ValueError("Unexpected trust root")
+        return data
+    except (OSError, ValueError) as exc:
+        raise BillingNotConfigured("Apple receipt verification is unavailable.") from exc
+
+
+@lru_cache(maxsize=2)
+def _apple_verifier(sandbox):
     try:
-        _verify_certificate_chain(certificates, root)
-        r = int.from_bytes(signature[:32], "big")
-        s = int.from_bytes(signature[32:], "big")
-        certificates[0].public_key().verify(
-            utils.encode_dss_signature(r, s),
-            f"{parts[0]}.{parts[1]}".encode(),
-            ec.ECDSA(hashes.SHA256()),
-        )
-    except InvalidSignature as exc:
-        raise InvalidReceipt("Apple transaction signature was rejected") from exc
-    if payload.get("bundleId") != BUNDLE_ID or payload.get("productId") != PRODUCT_ID:
+        from appstoreserverlibrary.models.Environment import Environment
+        from appstoreserverlibrary.signed_data_verifier import SignedDataVerifier
+        environment = Environment.SANDBOX if sandbox else Environment.PRODUCTION
+        app_id = int(os.getenv("APPLE_APP_ID", "6829929204"))
+        return SignedDataVerifier([_apple_root_der()], True, environment, BUNDLE_ID, app_id)
+    except (ImportError, ValueError, TypeError) as exc:
+        raise BillingNotConfigured("Apple purchase verification is unavailable.") from exc
+
+
+def configured(platform):
+    """Local preflight only. A store product and valid external agreements are also required."""
+    try:
+        if platform == "ios":
+            _apple_verifier(False)
+            return True
+        if platform == "android":
+            info = _google_account_info()
+            key = serialization.load_pem_private_key(info["private_key"].encode(), password=None)
+            return isinstance(key, rsa.RSAPrivateKey)
+    except (BillingNotConfigured, ValueError, TypeError, OSError, AttributeError):
+        pass
+    return False
+
+
+def _verified_transaction(jws):
+    verifier = _apple_verifier(False)
+    from appstoreserverlibrary.signed_data_verifier import VerificationException, VerificationStatus
+    try:
+        try:
+            return verifier.verify_and_decode_transaction(jws), False
+        except VerificationException as exc:
+            if exc.status != VerificationStatus.INVALID_ENVIRONMENT:
+                raise
+            # TestFlight and App Review operate against Apple's sandbox.
+            # Both paths require an Apple signature and the correct bundle.
+            return _apple_verifier(True).verify_and_decode_transaction(jws), True
+    except VerificationException as exc:
+        if exc.status == getattr(VerificationStatus, "RETRYABLE_VERIFICATION_FAILURE", None):
+            raise BillingNotConfigured("Apple verification is temporarily unavailable. Try restoring later.") from exc
+        raise InvalidReceipt("Apple could not verify the subscription.") from exc
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+        raise InvalidReceipt("Unreadable Apple transaction.") from exc
+
+
+def verify_apple(jws, now_ms=None):
+    if not isinstance(jws, str) or jws.count(".") != 2:
+        raise InvalidReceipt("unreadable Apple transaction")
+    info, sandbox = _verified_transaction(jws)
+    if info.bundleId != BUNDLE_ID or info.productId != PRODUCT_ID:
         raise InvalidReceipt("Apple transaction is for a different app or product")
-    if payload.get("revocationDate"):
-        raise InvalidReceipt("Apple transaction was revoked")
+    if info.revocationDate is not None or getattr(info, "isUpgraded", False):
+        raise InvalidReceipt("Apple transaction is no longer valid")
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     try:
-        expires_ms = int(payload["expiresDate"])
-        account_id = str(payload["originalTransactionId"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise InvalidReceipt("Apple transaction is missing its subscription period") from exc
-    if not account_id or expires_ms <= now_ms:
+        expires_ms = int(info.expiresDate)
+        account = str(info.originalTransactionId or "")
+    except (ValueError, TypeError) as exc:
+        raise InvalidReceipt("Apple subscription details are missing") from exc
+    if not account or expires_ms <= now_ms:
         raise InvalidReceipt("Apple subscription is not active")
-    return f"ios:{account_id}", expires_ms // 1000
+    prefix = "ios-sandbox" if sandbox else "ios"
+    return f"{prefix}:{account}", expires_ms // 1000
 
 
 def parse_google_subscription(payload, product_id, now_ms):
@@ -130,7 +147,7 @@ def parse_google_subscription(payload, product_id, now_ms):
     if matched is None:
         raise InvalidReceipt("Google Play subscription is for a different product")
     expiry = matched.get("expiryTime")
-    order_id = str(payload.get("latestOrderId") or "")
+    order_id = str(matched.get("latestSuccessfulOrderId") or payload.get("latestOrderId") or "")
     base_order = order_id.split("..", 1)[0]
     if not expiry or not base_order:
         raise InvalidReceipt("Google Play subscription is missing its period")
@@ -141,7 +158,9 @@ def parse_google_subscription(payload, product_id, now_ms):
     expires_ms = int(expires_at.timestamp() * 1000)
     if expires_ms <= int(now_ms):
         raise InvalidReceipt("Google Play subscription is not active")
-    return f"android:{base_order}", expires_ms // 1000
+    # Play represents test purchases by the presence of an empty object.
+    prefix = "android-sandbox" if payload.get("testPurchase") is not None else "android"
+    return f"{prefix}:{base_order}", expires_ms // 1000
 
 
 def _google_account_info():
@@ -186,9 +205,14 @@ def _google_access_token(info):
 
 
 def verify_google(purchase_token, now_ms=None):
+    if not configured("android"):
+        raise BillingNotConfigured("Google Play receipt verification is not configured.")
     info = _google_account_info()
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    access = _google_access_token(info)
+    try:
+        access = _google_access_token(info)
+    except (OSError, ValueError, InvalidReceipt) as exc:
+        raise BillingNotConfigured("Google Play verification is unavailable. Try restoring later.") from exc
     url = (
         "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/"
         f"{PACKAGE_NAME}/purchases/subscriptionsv2/tokens/{urllib.parse.quote(purchase_token, safe='')}"
@@ -198,5 +222,9 @@ def verify_google(purchase_token, now_ms=None):
         with urllib.request.urlopen(request, timeout=15) as response:
             payload = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
-        raise InvalidReceipt("Google Play rejected the purchase token") from exc
+        if exc.code in (400, 404, 410):
+            raise InvalidReceipt("Google Play rejected the purchase token") from exc
+        raise BillingNotConfigured("Google Play verification is unavailable. Try restoring later.") from exc
+    except (OSError, ValueError) as exc:
+        raise BillingNotConfigured("Google Play verification is unavailable. Try restoring later.") from exc
     return parse_google_subscription(payload, PRODUCT_ID, now_ms)

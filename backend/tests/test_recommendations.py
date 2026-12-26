@@ -111,8 +111,7 @@ class RouteTests(unittest.TestCase):
             token, info = self.api.accounts.register_email(email, "password1")
         except self.api.accounts.AccountError:
             token, info = self.api.accounts.login_email(email, "password1")
-        self.api.billing.activate_subscription(account, int(time.time()) + 30 * 24 * 3600)
-        self.api.billing.link_to_user(account, info["user_id"])
+        self.api.billing.activate_subscription(account, int(time.time()) + 30 * 24 * 3600, info["user_id"])
         return {"Authorization": f"Bearer {token}"}
 
     def setUp(self):
@@ -203,7 +202,7 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 502)
                 self.assertIn("try again", response.json()["detail"])
 
-    def test_bob_requires_subscription_and_stops_at_four_dollars(self):
+    def test_bob_requires_login_and_stops_at_subscription_cap(self):
         denied = self.client.post("/api/v2/chat_with_bob", json={"user_message": "Hello"})
         self.assertEqual(denied.status_code, 401)
         create = self.mock_reply({"bob_comment": "Here you go.", "recommended_cocktail_name": "Gin Tonic"})
@@ -214,6 +213,7 @@ class RouteTests(unittest.TestCase):
         self.assertIn("used up", blocked.json()["detail"])
         create.assert_not_awaited()
 
+    @patch.dict(os.environ, {"BOB_ENABLE_CLOUD_TRANSCRIPTION": "1"})
     def test_voice_uses_same_budget_and_never_calls_provider_when_capped(self):
         from unittest.mock import Mock
         create = Mock(return_value=SimpleNamespace(text="Hello"))

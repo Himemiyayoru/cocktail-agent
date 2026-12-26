@@ -1,0 +1,5 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": { "modules": ["BobSpeechModule"] },
+  "android": { "modules": ["expo.modules.bobspeech.BobSpeechModule"] }
+}

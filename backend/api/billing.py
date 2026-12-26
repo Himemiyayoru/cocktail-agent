@@ -1,17 +1,21 @@
 """Bob subscription ledger.
 
-The monthly AI allowance is $2.00; the subscription price is $4.99. Cost uses Groq's
-published gpt-oss-20b rates. Cached input is rounded up from $0.0375 to $0.038
-per million tokens so the recorded cost is never below the provider bill.
+Reserve before dispatch and reconcile measured usage in integer nano-dollars.
+Each active member has a separate allowance. Free and sandbox users share a
+UTC calendar-month pool, independent of paying members.
 """
 
-import hmac
 import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import threading
 import time
+from datetime import datetime, timezone
+from functools import wraps
 from hashlib import sha256
 
 MONTHLY_PRICE_USD = "4.99"
@@ -20,13 +24,14 @@ PRODUCT_ID = "bob_monthly"
 PAYWALL_MESSAGE = "Subscribe for $4.99/month to keep talking with Bob and get cocktail recommendations. The library, search, cabinet, and saved versions stay free."
 CAP_MESSAGE = "Bob's usage for this subscription period is used up. Chat and voice resume when the subscription renews."
 EXPIRED_MESSAGE = "Your Bob subscription has ended. Subscribe again to keep talking to Bob."
+GLOBAL_CAP_MESSAGE = "Bob's monthly service limit has been reached. Please try again next month. The recipe library is still available."
 
 # Nano-dollars (1e-9 USD) per token: uncached input, cached input, output.
 _KNOWN_PRICES = {
-    "openai/gpt-oss-20b": (75, 38, 300),
+    "openai/gpt-oss-20b": (170, 90, 360),
 }
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _connection = None
 _connection_path = None
 
@@ -35,19 +40,77 @@ class UnknownModelPrice(Exception):
     pass
 
 
+class BudgetExceeded(Exception):
+    pass
+
+
+class SubscriptionConflict(Exception):
+    pass
+
+
+def serialized(function):
+    """Never let another FastAPI thread commit an in-flight SQLite transaction."""
+    @wraps(function)
+    def locked(*args, **kwargs):
+        with _lock:
+            try:
+                return function(*args, **kwargs)
+            except Exception:
+                if _connection is not None and _connection.in_transaction:
+                    _connection.rollback()
+                raise
+    return locked
+
+
+def _dollars_to_nano(value):
+    if not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,9})?", value):
+        return 0
+    dollars, _, cents = value.partition(".")
+    return int(dollars) * 1_000_000_000 + int(cents.ljust(9, "0"))
+
+
+def global_budget_nano():
+    """UTC calendar month. Invalid or zero budgets pause the selected scope."""
+    return _dollars_to_nano(os.getenv("BOB_GLOBAL_MONTHLY_USD", "3.00").strip())
+
+
+def subscriber_budget_nano():
+    raw = os.getenv("BOB_SUBSCRIBER_MONTHLY_USD")
+    if raw is None:
+        return MONTHLY_BUDGET_NANO
+    amount = _dollars_to_nano(raw.strip())
+    if 0 < amount <= MONTHLY_BUDGET_NANO and amount % 10_000_000 == 0:
+        return amount
+    return 0
+
+
+def budget_scope():
+    return os.getenv("BOB_BUDGET_SCOPE", "trial").strip().lower()
+
+
+def _month():
+    return datetime.fromtimestamp(time.time(), timezone.utc).strftime("%Y-%m")
+
+
+def _sandbox(account_id):
+    return bool(account_id and account_id.startswith(("ios-sandbox:", "android-sandbox:")))
+
+
 def prices_for(model):
     raw = (
         os.getenv("GROQ_INPUT_NANO_PER_TOKEN"),
         os.getenv("GROQ_CACHED_NANO_PER_TOKEN"),
         os.getenv("GROQ_OUTPUT_NANO_PER_TOKEN"),
     )
-    if all(raw):
+    if any(value is not None for value in raw):
         try:
             prices = tuple(int(value) for value in raw)
-        except ValueError:
-            prices = ()
-        if len(prices) == 3 and all(price > 0 for price in prices):
-            return prices
+        except (TypeError, ValueError):
+            raise UnknownModelPrice(model) from None
+        if not all(0 < price <= 1_000_000_000 for price in prices):
+            raise UnknownModelPrice(model)
+        floor = _KNOWN_PRICES.get(model, (0, 0, 0))
+        return tuple(max(price, minimum) for price, minimum in zip(prices, floor))
     prices = _KNOWN_PRICES.get(model)
     if prices is None:
         raise UnknownModelPrice(model)
@@ -65,16 +128,20 @@ def token_cost_nano(model, prompt_tokens, cached_tokens, completion_tokens):
 
 def estimate_request_nano(model, prompt_characters, max_completion_tokens):
     # Reserve a byte-token upper bound, including a generous chat-template allowance.
-    return token_cost_nano(model, max(int(prompt_characters), 1) + 4096, 0, max(int(max_completion_tokens), 0))
+    uncached, cached, output = prices_for(model)
+    return (max(int(prompt_characters), 1) + 4096) * max(uncached, cached) + max(int(max_completion_tokens), 0) * output
 
 
 def usage_nano(model, usage):
-    if usage is None:
+    # Retain the full reservation for incomplete usage, including provider failures.
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if type(prompt) is not int or type(completion) is not int or prompt <= 0 or completion < 0:
         return None
-    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
-    completion = int(getattr(usage, "completion_tokens", 0) or 0)
     details = getattr(usage, "prompt_tokens_details", None)
-    cached = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+    cached = getattr(details, "cached_tokens", 0) or 0
+    if type(cached) is not int or not 0 <= cached <= prompt:
+        return None
     return token_cost_nano(model, prompt, cached, completion)
 
 
@@ -101,21 +168,50 @@ def _connect():
         return _connection
     if _connection is not None:
         _connection.close()
+        _connection = None
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    connection = sqlite3.connect(path, check_same_thread=False)
+    connection = sqlite3.connect(path, check_same_thread=False, timeout=10)
     connection.row_factory = sqlite3.Row
+    try:
+        with connection:
+            _migrate(connection)
+    except Exception:
+        connection.close()
+        raise
+    _connection = connection
+    _connection_path = path
+    return connection
+
+
+def _migrate(connection):
+    connection.execute("BEGIN IMMEDIATE")
     connection.execute("CREATE TABLE IF NOT EXISTS subscriptions (account_id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL, user_id TEXT)")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(subscriptions)")}
     if "user_id" not in columns:
         connection.execute("ALTER TABLE subscriptions ADD COLUMN user_id TEXT")
+    connection.execute("CREATE INDEX IF NOT EXISTS subscriptions_member ON subscriptions(user_id, expires_at)")
     connection.execute("CREATE TABLE IF NOT EXISTS usage (account_id TEXT NOT NULL, period_id TEXT NOT NULL, spent_nano INTEGER NOT NULL, PRIMARY KEY (account_id, period_id))")
     connection.execute("CREATE TABLE IF NOT EXISTS secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    connection.commit()
-    _connection = connection
-    _connection_path = path
-    return connection
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ai_months (month TEXT PRIMARY KEY, "
+        "spent_nano INTEGER NOT NULL CHECK(spent_nano >= 0), "
+        "trial_nano INTEGER NOT NULL DEFAULT 0 CHECK(trial_nano >= 0))"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS ai_pending (id TEXT PRIMARY KEY, month TEXT NOT NULL, "
+        "reserved INTEGER NOT NULL, account_id TEXT, period_id TEXT, trial_user TEXT)"
+    )
+    # The previous ledger only recorded subscription end dates. On first migration
+    # conservatively count all renewal periods that may overlap the current month.
+    if connection.execute("SELECT 1 FROM ai_months LIMIT 1").fetchone() is None:
+        month = _month()
+        start = int(datetime.fromisoformat(month + "-01T00:00:00+00:00").timestamp())
+        connection.execute(
+            "INSERT INTO ai_months(month, spent_nano) SELECT ?, COALESCE(SUM(spent_nano), 0) FROM usage "
+            "WHERE CAST(period_id AS INTEGER) >= ?", (month, start),
+        )
 
 
 def _token_secret():
@@ -146,29 +242,44 @@ def _read_token(token):
     except ValueError:
         return None
     expected = hmac.new(_token_secret(), body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, signature):
+    if not signature.isascii() or not hmac.compare_digest(expected, signature):
         return None
     try:
         payload = json.loads(body.decode())
-    except json.JSONDecodeError:
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(payload, dict):
         return None
     return payload
 
 
-def activate_subscription(account_id, expires_at):
+@serialized
+def activate_subscription(account_id, expires_at, user_id=None, *, renewal_only=False):
     expires_at = int(expires_at)
     if expires_at <= int(time.time()):
         raise ValueError("subscription is not active")
-    with _lock:
-        connection = _connect()
-        connection.execute(
-            "INSERT INTO subscriptions (account_id, expires_at) VALUES (?, ?) "
-            "ON CONFLICT(account_id) DO UPDATE SET expires_at = MAX(subscriptions.expires_at, excluded.expires_at)",
-            (account_id, expires_at),
+    connection = _connect()
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if user_id and connection.execute(
+            "SELECT 1 FROM app_users WHERE user_id = ? AND deleted_at IS NULL", (user_id,),
+        ).fetchone() is None:
+            raise ValueError("account is inactive")
+        # A background refresh must never attach a new, transferred, or
+        # previously unclaimed store receipt. Hold the write lock until commit.
+        if renewal_only and (not user_id or connection.execute(
+            "SELECT 1 FROM subscriptions WHERE account_id = ? AND user_id = ?", (account_id, user_id),
+        ).fetchone() is None):
+            raise SubscriptionConflict()
+        result = connection.execute(
+            "INSERT INTO subscriptions (account_id, expires_at, user_id) VALUES (?, ?, ?) "
+            "ON CONFLICT(account_id) DO UPDATE SET expires_at = MAX(subscriptions.expires_at, excluded.expires_at), "
+            "user_id = COALESCE(subscriptions.user_id, excluded.user_id) "
+            "WHERE subscriptions.user_id IS NULL OR subscriptions.user_id = excluded.user_id",
+            (account_id, expires_at, user_id),
         )
-        connection.commit()
+        if result.rowcount != 1:
+            raise SubscriptionConflict()
     return _sign({"sub": account_id, "exp": expires_at})
 
 
@@ -185,7 +296,7 @@ def access_state(token):
         return "expired", None
     with _lock:
         connection = _connect()
-        row = connection.execute("SELECT expires_at FROM subscriptions WHERE account_id = ?", (account_id,)).fetchone()
+        row = connection.execute("SELECT expires_at FROM subscriptions WHERE account_id = ? AND user_id IS NULL", (account_id,)).fetchone()
     if row is None or int(row["expires_at"]) <= now:
         return "expired", None
     return "active", account_id
@@ -194,16 +305,32 @@ def access_state(token):
 def link_to_user(store_account_id, user_id):
     with _lock:
         connection = _connect()
-        connection.execute("UPDATE subscriptions SET user_id = ? WHERE account_id = ?", (user_id, store_account_id))
-        connection.commit()
+        with connection:
+            result = connection.execute(
+                "UPDATE subscriptions SET user_id = ? WHERE account_id = ? AND (user_id IS NULL OR user_id = ?)",
+                (user_id, store_account_id, user_id),
+            )
+            if result.rowcount != 1:
+                raise SubscriptionConflict()
+
+
+@serialized
+def renewable_stores(user_id):
+    rows = _connect().execute(
+        "SELECT account_id FROM subscriptions WHERE user_id = ? AND expires_at <= ?",
+        (user_id, int(time.time())),
+    )
+    stores = {row["account_id"].partition(":")[0].removesuffix("-sandbox") for row in rows}
+    return sorted(stores.intersection({"ios", "android"}))
 
 
 def store_account_for_user(user_id):
     with _lock:
         connection = _connect()
         row = connection.execute(
-            "SELECT account_id, expires_at FROM subscriptions WHERE user_id = ? ORDER BY expires_at DESC",
-            (user_id,),
+            "SELECT account_id, expires_at FROM subscriptions WHERE user_id = ? AND expires_at > ? "
+            "ORDER BY (account_id LIKE 'ios-sandbox:%' OR account_id LIKE 'android-sandbox:%'), expires_at DESC",
+            (user_id, int(time.time())),
         ).fetchone()
     if row is None or int(row["expires_at"]) <= int(time.time()):
         return None
@@ -220,60 +347,159 @@ def _period_id(account_id):
     row = connection.execute("SELECT expires_at FROM subscriptions WHERE account_id = ?", (account_id,)).fetchone()
     if row is None or int(row["expires_at"]) <= int(time.time()):
         return None
-    return str(int(row["expires_at"]))
+    return _month() if _sandbox(account_id) else str(int(row["expires_at"]))
 
 
-def try_reserve(account_id, estimate_nano):
-    estimate_nano = int(estimate_nano)
-    if estimate_nano < 0:
-        raise ValueError("estimate must be positive")
-    with _lock:
-        connection = _connect()
-        connection.execute("BEGIN IMMEDIATE")
-        period_id = _period_id(account_id)
-        if period_id is None:
-            connection.rollback()
-            return False
-        connection.execute(
-            "INSERT INTO usage (account_id, period_id, spent_nano) VALUES (?, ?, 0) ON CONFLICT DO NOTHING",
-            (account_id, period_id),
-        )
-        spent = int(connection.execute(
-            "SELECT spent_nano FROM usage WHERE account_id = ? AND period_id = ?",
-            (account_id, period_id),
-        ).fetchone()["spent_nano"])
-        if spent + estimate_nano > MONTHLY_BUDGET_NANO:
-            connection.rollback()
-            return False
-        connection.execute(
-            "UPDATE usage SET spent_nano = ? WHERE account_id = ? AND period_id = ?",
-            (spent + estimate_nano, account_id, period_id),
-        )
-        connection.commit()
-        return period_id
+def _member_spent(connection, account_id, user_id, now, month):
+    """The sum over one member's active periods has exactly ONE allowance.
 
-
-def settle(account_id, reserved_nano, actual_nano, period_id=None):
-    delta = int(actual_nano) - int(reserved_nano)
-    with _lock:
-        connection = _connect()
-        period_id = period_id or _period_id(account_id)
-        if period_id is None:
-            return
-        connection.execute("BEGIN IMMEDIATE")
-        row = connection.execute(
-            "SELECT spent_nano FROM usage WHERE account_id = ? AND period_id = ?",
-            (account_id, period_id),
+    The same store ID retains spending when restored. Multiple stores attached
+    to a single member cannot stack their balances. A renewed/expired member
+    changes only that member's slice of the aggregate. For TestFlight and test
+    purchases, include even expired receipts in this month's sandbox slice.
+    """
+    sandbox = _sandbox(account_id)
+    rows = connection.execute(
+        "SELECT account_id, expires_at FROM subscriptions WHERE user_id = ?" if user_id else
+        "SELECT account_id, expires_at FROM subscriptions WHERE account_id = ?",
+        (user_id or account_id,),
+    )
+    total = 0
+    for item in rows:
+        store = item["account_id"]
+        if _sandbox(store) != sandbox or (not sandbox and item["expires_at"] <= now):
+            continue
+        period = month if sandbox else str(item["expires_at"])
+        usage = connection.execute(
+            "SELECT spent_nano FROM usage WHERE account_id = ? AND period_id = ?", (store, period),
         ).fetchone()
-        if row is None:
-            connection.rollback()
-            return
-        spent = max(0, int(row["spent_nano"]) + delta)
+        total += usage["spent_nano"] if usage else 0
+    return total
+
+
+@serialized
+def active_member_budget():
+    """Internal aggregate. Exactly one $2 ceiling per distinct active paid member.
+
+    Reservations enforce each summand individually under BEGIN IMMEDIATE. A
+    member therefore cannot borrow another's balance or block them by expiring.
+    Legacy unclaimed paid receipts each represent one existing subscription.
+    """
+    connection = _connect()
+    now = int(time.time())
+    members = connection.execute(
+        "SELECT COUNT(DISTINCT COALESCE('user:' || user_id, 'legacy:' || account_id)) "
+        "FROM subscriptions WHERE expires_at > ? AND account_id NOT LIKE 'ios-sandbox:%' "
+        "AND account_id NOT LIKE 'android-sandbox:%'", (now,),
+    ).fetchone()[0]
+    return {"active_members": members, "limit_nano": members * subscriber_budget_nano()}
+
+
+@serialized
+def reserve_ai(account_id, user_id, estimate_nano, take_trial=None):
+    """Reserve local and shared allowances before contacting any paid provider.
+
+    There is no mutable global "current month" row. Requests settle into their
+    original month and subscription period even after a concurrent renewal.
+    """
+    if type(estimate_nano) is not int or estimate_nano <= 0:
+        raise ValueError("estimate must be positive")
+    connection = _connect()
+    reservation = secrets.token_hex(16)
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        month = _month()
+        period_id = None
+        if account_id is not None:
+            row = connection.execute(
+                "SELECT expires_at, user_id FROM subscriptions WHERE account_id = ?", (account_id,),
+            ).fetchone()
+            now = int(time.time())
+            if not row or row["user_id"] != user_id or row["expires_at"] <= now:
+                raise BudgetExceeded(EXPIRED_MESSAGE)
+            if _member_spent(connection, account_id, user_id, now, month) + estimate_nano > subscriber_budget_nano():
+                raise BudgetExceeded(CAP_MESSAGE)
+            period_id = month if _sandbox(account_id) else str(row["expires_at"])
+            connection.execute(
+                "INSERT OR IGNORE INTO usage(account_id, period_id, spent_nano) VALUES (?, ?, 0)",
+                (account_id, period_id),
+            )
+            result = connection.execute(
+                "UPDATE usage SET spent_nano = spent_nano + ? WHERE account_id = ? AND period_id = ? "
+                "AND spent_nano <= ?",
+                (estimate_nano, account_id, period_id, subscriber_budget_nano() - estimate_nano),
+            )
+            if result.rowcount != 1:
+                raise BudgetExceeded(CAP_MESSAGE)
+        elif not user_id or not take_trial or not take_trial(connection, user_id):
+            raise BudgetExceeded(PAYWALL_MESSAGE)
+
+        # Always account for both totals so changing scopes cannot refill a budget.
+        scope = budget_scope()
+        if scope not in ("all", "trial"):
+            raise BudgetExceeded(GLOBAL_CAP_MESSAGE)
+        connection.execute("INSERT OR IGNORE INTO ai_months(month, spent_nano) VALUES (?, 0)", (month,))
+        trial_amount = estimate_nano if account_id is None or _sandbox(account_id) else 0
+        totals = connection.execute("SELECT * FROM ai_months WHERE month = ?", (month,)).fetchone()
+        if scope == "all" and totals["spent_nano"] + estimate_nano > global_budget_nano():
+            raise BudgetExceeded(GLOBAL_CAP_MESSAGE)
+        if scope == "trial" and trial_amount and totals["trial_nano"] + trial_amount > global_budget_nano():
+            raise BudgetExceeded(GLOBAL_CAP_MESSAGE)
         connection.execute(
-            "UPDATE usage SET spent_nano = ? WHERE account_id = ? AND period_id = ?",
-            (spent, account_id, period_id),
+            "UPDATE ai_months SET spent_nano = spent_nano + ?, trial_nano = trial_nano + ? WHERE month = ?",
+            (estimate_nano, trial_amount, month),
         )
-        connection.commit()
+        connection.execute(
+            "INSERT INTO ai_pending (id, month, account_id, period_id, reserved, trial_user) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (reservation, month, account_id, period_id, estimate_nano, None if account_id else user_id),
+        )
+    return reservation
+
+
+@serialized
+def paid_budget_available(estimate_nano):
+    if not 0 < estimate_nano <= subscriber_budget_nano():
+        return False
+    connection = _connect()
+    if budget_scope() == "trial":
+        return True
+    if budget_scope() != "all":
+        return False
+    row = connection.execute("SELECT spent_nano FROM ai_months WHERE month = ?", (_month(),)).fetchone()
+    return estimate_nano <= global_budget_nano() - (row[0] if row else 0)
+
+
+@serialized
+def settle_ai(reservation, actual_nano=None, *, refund_trial=False):
+    """Apply usage at most once. Missing usage keeps the conservative charge.
+
+    A failed reply can restore a free turn without refunding any provider cost.
+    Process crashes retain the reservation rather than enabling unmetered retries.
+    """
+    connection = _connect()
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM ai_pending WHERE id = ?", (reservation,)).fetchone()
+        if not row:
+            return
+        if type(actual_nano) is int and actual_nano > 0:
+            delta = actual_nano - row["reserved"]
+            connection.execute(
+                "UPDATE ai_months SET spent_nano = spent_nano + ?, trial_nano = trial_nano + ? WHERE month = ?",
+                (delta, delta if row["account_id"] is None or _sandbox(row["account_id"]) else 0, row["month"]),
+            )
+            if row["account_id"] is not None:
+                connection.execute(
+                    "UPDATE usage SET spent_nano = spent_nano + ? WHERE account_id = ? AND period_id = ?",
+                    (delta, row["account_id"], row["period_id"]),
+                )
+        if row["trial_user"] and refund_trial:
+            connection.execute(
+                "UPDATE identities SET free_chats_used = MAX(free_chats_used - 1, 0) WHERE user_id = ?",
+                (row["trial_user"],),
+            )
+        connection.execute("DELETE FROM ai_pending WHERE id = ?", (reservation,))
 
 
 def set_spent_nano(account_id, spent_nano):
@@ -300,15 +526,14 @@ def public_allowance(account_id):
         period_id = _period_id(account_id)
         spent = 0
         if period_id is not None:
-            row = connection.execute(
-                "SELECT spent_nano FROM usage WHERE account_id = ? AND period_id = ?",
-                (account_id, period_id),
-            ).fetchone()
-            spent = int(row["spent_nano"]) if row else 0
+            user_id = connection.execute("SELECT user_id FROM subscriptions WHERE account_id = ?",
+                                         (account_id,)).fetchone()[0]
+            spent = _member_spent(connection, account_id, user_id, int(time.time()), _month())
     spent_cents = 0 if spent <= 0 else (spent + 9_999_999) // 10_000_000
-    remaining_cents = max(0, 200 - spent_cents)
+    limit_cents = subscriber_budget_nano() // 10_000_000
+    remaining_cents = max(0, limit_cents - spent_cents)
     return {
-        "budget_usd": "2.00",
+        "budget_usd": _format_usd(limit_cents),
         "spent_usd": _format_usd(spent_cents),
         "remaining_usd": _format_usd(remaining_cents),
     }

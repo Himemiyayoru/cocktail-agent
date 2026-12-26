@@ -5,23 +5,24 @@ import time
 import uvicorn
 from fastapi import FastAPI, HTTPException, UploadFile, File, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from typing import List, Optional
 from openai import AsyncOpenAI, OpenAI
 from dotenv import load_dotenv
 
 if __package__:
-    from . import accounts, billing, store_receipts
+    from . import accounts, billing, store_receipts, legal_pages
     from .recommendations import find_exact_recipe, match_recipes, normalize_inventory, normalize_name, rank_substitutes
 else:
     import accounts
+    import legal_pages
     import billing
     import store_receipts
     from recommendations import find_exact_recipe, match_recipes, normalize_inventory, normalize_name, rank_substitutes
 
 # Load environment variables from .env file
-load_dotenv()
+if os.getenv("RENDER") != "true":
+    load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 # ==========================================
 # 1. Cloud Model Initialization (Groq & OpenAI)
@@ -32,23 +33,24 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
 
 # Catalog, inventory, and substitution tools remain available without AI keys.
 groq_api_key = (os.getenv("GROQ_API_KEY") or "").strip()
-openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+openai_api_key = (os.getenv("OPENAI_API_KEY") or "").strip() if os.getenv("BOB_ENABLE_CLOUD_TRANSCRIPTION") == "1" else ""
 groq_client = AsyncOpenAI(
     base_url="https://api.groq.com/openai/v1",
     api_key=groq_api_key,
-    max_retries=0,
+    max_retries=0, timeout=35.0,
 ) if groq_api_key else None
 
 # Initialize synchronous client for OpenAI (Whisper API)
 openai_client = OpenAI(
     api_key=openai_api_key,
-    max_retries=0,
+    max_retries=0, timeout=35.0,
 ) if openai_api_key else None
 
 print("[SYSTEM] Optional cloud clients configured.")
 
 # Initialize FastAPI application
 app = FastAPI(title="Bob's Special Blend API", version="2.0")
+legal_pages.register(app)
 
 # Configure CORS to allow cross-origin requests from the frontend app
 app.add_middleware(
@@ -128,10 +130,33 @@ def require_user(request: Request) -> str:
     return user_id
 
 
+def bob_identity(request):
+    token = bearer_token(request)
+    user_id = accounts.require_user(token)
+    if user_id:
+        return user_id, billing.store_account_for_user(user_id)
+    # Older signed clients may finish an active paid period until an account
+    # claims that subscription. They cannot register, renew, or claim free turns.
+    if "." in token:
+        store_id = billing.authenticate(token)
+        if store_id:
+            return None, store_id
+    raise HTTPException(status_code=401, detail="Sign in to use Bob's Special Blend.")
+
+
+def reserve_budget(user_id, store_id, amount):
+    try:
+        return billing.reserve_ai(store_id, user_id, amount, accounts.consume_trial_locked)
+    except billing.BudgetExceeded as exc:
+        code = 503 if str(exc) == billing.GLOBAL_CAP_MESSAGE else 402
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
 def bob_payload(user_id, store_id, payload):
-    info = accounts.profile(user_id)
+    info = accounts.profile(user_id) if user_id else {"subscribed": True, "free_chats_remaining": 0}
     payload["subscribed"] = info["subscribed"]
     payload["free_chats_remaining"] = info["free_chats_remaining"]
+    payload["free_chats_total"] = accounts.FREE_CHATS
     if store_id:
         payload.update(billing.public_allowance(store_id))
     return payload
@@ -149,47 +174,6 @@ def get_all_recipes():
     """Retrieve a lightweight list of all available recipes."""
     data = [{"id": i, "name": c.get("name"), "glass_type": c.get("glass_type")} for i, c in enumerate(COCKTAILS_DB)]
     return {"status": "success", "count": len(data), "data": data}
-
-
-PRIVACY_POLICY_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Privacy Policy — Bob's Special Blend</title>
-<style>
-body { font-family: Georgia, serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #111; }
-h1 { font-size: 1.6rem; }
-h2 { font-size: 1.15rem; margin-top: 1.6rem; }
-</style>
-</head>
-<body>
-<h1>Privacy Policy</h1>
-<p>Bob's Special Blend (“the app”) is a cocktail recipe app. This policy describes what the app and its server handle. It was last updated on November 2, 2026.</p>
-<h2>Information stored on your device</h2>
-<p>Your cabinet, saved recipe versions, and Bob subscription access token stay on your device. The recipe library is included with the app.</p>
-<h2>Information sent to our server</h2>
-<p>When you use Bob, the app sends your chat text, and any voice recording you choose to transcribe, to our server at bob-ai-backend.onrender.com. The server sends chat text to Groq and voice audio to OpenAI so Bob can reply or transcribe it. Chat text and voice recordings are used only for that request and are not stored afterward.</p>
-<p>The server briefly sees the network address of a request so it can limit how many Bob requests that network can make in an hour. Those addresses stay in memory and are not written to the billing database.</p>
-<h2>Purchases</h2>
-<p>Apple or Google processes the $4.99 monthly subscription. We do not receive your card number. We receive the store’s transaction identifier so we can confirm the subscription and apply the monthly allowance. We store that identifier, the subscription expiry, and how much of the monthly model allowance has been used.</p>
-<h2>How we use this information</h2>
-<p>We use it to run Bob and enforce the monthly model allowance. We do not sell personal information and we do not use it for advertising.</p>
-<h2 id="deletion">Delete your data</h2>
-<p>This section is for Bob's Special Blend. Chat text and voice recordings are not stored after the request, so there is nothing to delete for them. Network addresses used to limit requests are kept only in memory and are not saved in the billing database.</p>
-<p>To delete the subscription records we do store, email himemiyayoru@hotmail.com with the subject “Delete my Bob data” and the Google Play or Apple account email you used to subscribe. We delete the store transaction identifier, subscription expiry, and monthly allowance records after we match them to that request. We do not keep those records for an extra period. Cabinet items and saved recipes stay on your device until you remove them or uninstall the app.</p>
-<h2>Children</h2>
-<p>The app is about alcoholic drinks and is not directed at children.</p>
-<h2>Contact</h2>
-<p>Questions about this policy: himemiyayoru@hotmail.com</p>
-</body>
-</html>
-"""
-
-
-@app.get("/privacy", response_class=HTMLResponse)
-def privacy_policy():
-    return PRIVACY_POLICY_HTML
 
 
 @app.get("/health")
@@ -327,15 +311,33 @@ def run_physics_simulation(recipe_name: str, method: str, components: List[dict]
 
 
 # ==========================================
-# 6. Whisper Audio Transcription (Cloud)
+# 6. Accounts, subscription verification, and opt-in legacy transcription
 # ==========================================
 class AccountRequest(BaseModel):
-    email: Optional[str] = None
-    password: Optional[str] = None
-    phone: Optional[str] = None
-    code: Optional[str] = None
-    id_token: Optional[str] = None
-    identity_token: Optional[str] = None
+    email: Optional[str] = Field(default=None, max_length=254)
+    password: Optional[str] = Field(default=None, max_length=512)
+    phone: Optional[str] = Field(default=None, max_length=32)
+    code: Optional[str] = Field(default=None, max_length=10)
+
+
+@app.get("/api/v2/auth/providers")
+def auth_providers():
+    # Check pricing, server-side credentials and headroom before opening a
+    # native purchase sheet. Receipt verification still runs on every claim.
+    ready = False
+    if groq_client is not None and COCKTAILS_DB:
+        try:
+            menu_bytes = len(", ".join(item["name"] for item in COCKTAILS_DB).encode("utf-8"))
+            ready = billing.paid_budget_available(
+                billing.estimate_request_nano(GROQ_MODEL, menu_bytes + 4096 + 4 * 4000, 512)
+            )
+        except (billing.UnknownModelPrice, RuntimeError, OSError, billing.sqlite3.Error):
+            ready = False
+    return {
+        **accounts.providers(),
+        "ios_purchases": ready and store_receipts.configured("ios"),
+        "android_purchases": ready and store_receipts.configured("android"),
+    }
 
 
 def account_result(token, info):
@@ -378,27 +380,17 @@ def verify_phone(req: AccountRequest):
 
 
 @app.post("/api/v2/auth/google")
-def login_google(req: AccountRequest):
-    try:
-        token, info = accounts.login_google(req.id_token or "")
-    except accounts.AccountError as exc:
-        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-    return account_result(token, info)
-
-
 @app.post("/api/v2/auth/apple")
-def login_apple(req: AccountRequest):
-    try:
-        token, info = accounts.login_apple(req.identity_token or "")
-    except accounts.AccountError as exc:
-        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
-    return account_result(token, info)
+def social_unavailable():
+    raise HTTPException(status_code=503, detail="Please sign in with email.")
 
 
 @app.get("/api/v2/account")
 def account_profile(request: Request):
     user_id = require_user(request)
-    return {"status": "success", **accounts.profile(user_id)}
+    info = accounts.profile(user_id)
+    return {"status": "success", **info,
+            "renewable_stores": [] if info["subscribed"] else billing.renewable_stores(user_id)}
 
 
 @app.delete("/api/v2/account")
@@ -410,17 +402,30 @@ def delete_account(request: Request):
 
 @app.get("/api/v2/bob/access")
 def bob_access(request: Request):
-    user_id = require_user(request)
-    return bob_payload(user_id, billing.store_account_for_user(user_id), {"status": "success"})
+    user_id, store_id = bob_identity(request)
+    return bob_payload(user_id, store_id, {"status": "success"})
 
 
 @app.post("/api/v2/bob/subscription")
 def activate_bob_subscription(req: BobSubscriptionRequest, request: Request):
+    return _apply_verified_purchase(req, request, renewal_only=False)
+
+
+@app.post("/api/v2/bob/subscription/renew")
+def renew_bob_subscription(req: BobSubscriptionRequest, request: Request):
+    return _apply_verified_purchase(req, request, renewal_only=True)
+
+
+def _apply_verified_purchase(req, request, *, renewal_only):
     user_id = require_user(request)
     try:
         account_id, expires_at = store_receipts.verify(req.platform, req.product_id, req.purchase_token)
-        billing.activate_subscription(account_id, expires_at)
-        billing.link_to_user(account_id, user_id)
+        billing.activate_subscription(account_id, expires_at, user_id=user_id, renewal_only=renewal_only)
+    except billing.SubscriptionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="This subscription is already linked to a different Bob account. Sign in with the original account.",
+        ) from exc
     except store_receipts.BillingNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (store_receipts.InvalidReceipt, ValueError) as exc:
@@ -431,10 +436,11 @@ def activate_bob_subscription(req: BobSubscriptionRequest, request: Request):
 @app.post("/api/v2/transcribe")
 async def transcribe_audio(request: Request, audio_file: UploadFile = File(...)):
     """Meter chat and voice against the same server-side monthly allowance."""
-    user_id = require_user(request)
-    store_id = billing.store_account_for_user(user_id)
-    if openai_client is None:
+    user_id, store_id = bob_identity(request)
+    if os.getenv("BOB_ENABLE_CLOUD_TRANSCRIPTION") != "1" or openai_client is None:
         raise HTTPException(status_code=503, detail="Voice transcription is unavailable. You can still type your message.")
+    if store_id is None:
+        raise HTTPException(status_code=402, detail="Use on-device dictation or type your message.")
     from starlette.concurrency import run_in_threadpool
     try:
         from .audio_meter import prepare_audio
@@ -445,17 +451,13 @@ async def transcribe_audio(request: Request, audio_file: UploadFile = File(...))
         raise HTTPException(status_code=413, detail="Please record a shorter message (maximum 2 minutes).")
     try:
         wav, seconds = await run_in_threadpool(prepare_audio, payload)
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail="Voice transcription is unavailable. Type your message instead.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # Whisper: $0.006/minute, rounded up to a whole second.
     reserved = math.ceil(seconds) * 100_000
-    if store_id is None:
-        if accounts.free_chats_remaining(user_id) <= 0:
-            raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE)
-    else:
-        period_id = billing.try_reserve(store_id, reserved)
-        if not period_id:
-            raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
+    reservation = reserve_budget(user_id, store_id, reserved)
     try:
         result = await run_in_threadpool(
             openai_client.audio.transcriptions.create,
@@ -466,6 +468,8 @@ async def transcribe_audio(request: Request, audio_file: UploadFile = File(...))
     except Exception as exc:
         # Keep the reservation: connection loss does not prove the call was unbilled.
         raise HTTPException(status_code=502, detail="Transcription could not finish. Please try again.") from exc
+    finally:
+        billing.settle_ai(reservation)
 
 
 # ==========================================
@@ -474,15 +478,11 @@ async def transcribe_audio(request: Request, audio_file: UploadFile = File(...))
 @app.post("/api/v2/chat_with_bob")
 async def chat_with_bob(req: BobChatRequest, request: Request):
     """Handle conversational AI requests via Groq, incorporating rate limiting and strict JSON output formatting."""
-    user_id = require_user(request)
-    store_id = billing.store_account_for_user(user_id)
-
-    def take_free_turn():
-        if store_id is None and not accounts.consume_free_chat(user_id):
-            raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE)
+    user_id, store_id = bob_identity(request)
+    if store_id is None and accounts.free_chats_remaining(user_id) <= 0:
+        raise HTTPException(status_code=402, detail=billing.PAYWALL_MESSAGE)
 
     def reply(payload):
-        take_free_turn()
         return bob_payload(user_id, store_id, payload)
 
     inventory = req.inventory or []
@@ -512,7 +512,7 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
         raise HTTPException(status_code=503, detail="Bob's chat is unavailable. You can still browse recipes and match your cabinet.")
 
     # --- Rate Limiting Logic ---
-    client_ip = request.client.host
+    client_ip = request.client.host if request.client else "unknown"
     current_time = time.time()
 
     # Reset counter if IP is new or the 1-hour window has expired
@@ -521,7 +521,6 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
 
     # Block request if the limit is exceeded
     if IP_RATE_LIMIT[client_ip]["count"] >= MAX_REQUESTS_PER_HOUR:
-        print(f"[RATE LIMIT] Blocked IP (Chat): {client_ip}")
         raise HTTPException(status_code=429, detail="Bob is taking a break. Please try again later.")
 
     # Increment counter upon successful check
@@ -557,43 +556,30 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
     }}
     """
 
+    reservation = None
+    actual = None
     try:
         prompt_characters = len(system_prompt.encode("utf-8")) + len(req.user_message.encode("utf-8"))
         try:
             reserved = billing.estimate_request_nano(GROQ_MODEL, prompt_characters, 512)
         except billing.UnknownModelPrice as exc:
             raise HTTPException(status_code=503, detail="Bob's model price is not configured, so chat is paused.") from exc
-        if store_id is None:
-            if groq_client is None:
-                raise HTTPException(status_code=503, detail="Bob's chat is unavailable right now. You can still browse recipes.")
-            take_free_turn()
-            period_id = None
-        else:
-            period_id = billing.try_reserve(store_id, reserved)
-            if not period_id:
-                raise HTTPException(status_code=402, detail=billing.CAP_MESSAGE)
-        try:
-            response = await groq_client.chat.completions.create(
-                model=GROQ_MODEL,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": req.user_message}
-                ],
-                temperature=0.5,
-                max_completion_tokens=512,
-                response_format={"type": "json_object"},
-                extra_body={
-                    "reasoning_effort": "low",
-                    "reasoning_format": "hidden",
-                },
-            )
-            if store_id is not None:
-                actual = billing.usage_nano(GROQ_MODEL, getattr(response, "usage", None))
-                billing.settle(store_id, reserved, reserved if actual is None else actual, period_id)
-        except Exception:
-            # A timeout may still incur provider charges; keep the reservation.
-            # No automatic retries are allowed on paid provider calls.
-            raise
+        reservation = reserve_budget(user_id, store_id, reserved)
+        response = await groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": req.user_message}
+            ],
+            temperature=0.5,
+            max_completion_tokens=512,
+            response_format={"type": "json_object"},
+            extra_body={
+                "reasoning_effort": "low",
+                "reasoning_format": "hidden",
+            },
+        )
+        actual = billing.usage_nano(GROQ_MODEL, getattr(response, "usage", None))
 
         raw_content = (response.choices[0].message.content or "").strip()
         if not raw_content:
@@ -615,7 +601,10 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
             raise ValueError("Model reply fields are invalid")
 
         matched = find_exact_recipe(candidates, rec_name)
-        if rec_name.strip() and matched is None:
+        unverified = bool(rec_name.strip()) and matched is None
+        billing.settle_ai(reservation, actual, refund_trial=unverified)
+        reservation = None
+        if unverified:
             return bob_payload(user_id, store_id, {
                 "status": "success",
                 "bob_says": "I couldn't verify that recommendation against the available menu. Try asking again, or pick a recipe from the library.",
@@ -640,8 +629,12 @@ async def chat_with_bob(req: BobChatRequest, request: Request):
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[ERROR] Bob Cognitive Core failure: {e}")
+        print(f"[ERROR] Bob Cognitive Core failure: {type(e).__name__}")
         raise HTTPException(status_code=502, detail="Bob couldn't finish that reply. Please try again, or browse recipes while chat is unavailable.") from e
+    finally:
+        if reservation is not None:
+            # Restore a failed free turn but keep the full provider charge on timeout.
+            billing.settle_ai(reservation, actual, refund_trial=True)
 
 
 if __name__ == "__main__":
