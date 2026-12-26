@@ -13,6 +13,7 @@
       "icon": "./assets/images/icon.png",
       "infoPlist": {
         "NSMicrophoneUsageDescription": "Hold the microphone to dictate a draft for Bob. Audio stays on this device.",
+        "NSPhotoLibraryUsageDescription": "The image viewer can load a photo selected from your library. Bob uses built-in cocktail images and does not need photo access for recipes, chat, or dictation.",
         "NSSpeechRecognitionUsageDescription": "Turn speech into an editable draft on this device. Only the text you choose to send goes to Bob.",
         "ITSAppUsesNonExemptEncryption": false
       }
