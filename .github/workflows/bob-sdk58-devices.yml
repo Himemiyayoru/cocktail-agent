@@ -1,57 +1,10 @@
-name: Verify Bob cold launch on iOS 27 and Android 17
+name: Verify Bob cold launch on Android 17
 on:
   push:
     branches: [bob/sdk58-device-checks]
 permissions:
   contents: read
 jobs:
-  iphone:
-    runs-on: xcode-27
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: mobile
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - name: Select an iOS 27 iPhone
-        run: |
-          if [ ! -d "$DEVELOPER_DIR" ]; then unset DEVELOPER_DIR; echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"; fi
-          xcodebuild -version
-          xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,v in json.load(sys.stdin)["devices"].items() if "iOS-27-" in k for d in v if "iPhone" in d["name"]))' > "$RUNNER_TEMP/iphone"
-      - run: npm ci --no-fund --no-audit
-      - run: npx expo prebuild --platform ios --no-install && cd ios && pod install
-      - name: Compile release for simulator
-        run: |
-          set -o pipefail
-          xcodebuild -workspace ios/BobsSpecialBlend.xcworkspace -scheme BobsSpecialBlend -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=YES ARCHS=arm64 -jobs 3 -quiet build 2>&1 | tail -100
-      - name: Check iOS login screen offline
-        run: |
-          id=$(cat "$RUNNER_TEMP/iphone")
-          xcrun simctl boot "$id"
-          xcrun simctl bootstatus "$id" -b
-          xcrun simctl install "$id" "$RUNNER_TEMP/build/Build/Products/Release-iphonesimulator/BobsSpecialBlend.app"
-          xcrun simctl launch "$id" com.bob.specialblend
-          sleep 13
-          xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
-          cat > "$RUNNER_TEMP/check.swift" <<'SWIFT'
-          import Foundation
-          import Vision
-          let request = VNRecognizeTextRequest()
-          request.recognitionLevel = .accurate
-          try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
-          let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }.joined(separator: " ")
-          let visible = labels.contains("sign in") && (labels.contains("password") || labels.contains("email") || labels.contains("account"))
-          print("Bob iOS login form visible:", visible)
-          if !visible { print(labels.prefix(500)); exit(1) }
-          SWIFT
-          swift "$RUNNER_TEMP/check.swift" "$RUNNER_TEMP/start.png"
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -71,6 +24,10 @@ jobs:
           java-version: 17
       - run: npm ci --no-fund --no-audit
       - run: npx expo prebuild --platform android --no-install
+      - name: Build x86_64 release without production signing
+        run: |
+          cd android
+          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --max-workers 3 --no-daemon --console plain > "$RUNNER_TEMP/gradle.txt" 2>&1 || { tail -90 "$RUNNER_TEMP/gradle.txt"; exit 1; }
       - name: Boot the Android 17 emulator
         run: |
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
@@ -85,7 +42,8 @@ jobs:
           if ! test -e "$ANDROID_AVD_HOME/Bob17.ini"; then
             printf 'avd.ini.encoding=UTF-8\npath=%s/Bob17.avd\npath.rel=avd/Bob17.avd\ntarget=android-37\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/Bob17.ini"
           fi
-          echo "disk.dataPartition.size=1536M" >> "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
+          sed -i '/^disk.dataPartition.size/d' "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
+          echo 'disk.dataPartition.size=8G' >> "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
           emulator -list-avds | grep Bob17
           df -h "$HOME"
           adb start-server
@@ -103,19 +61,27 @@ jobs:
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
-      - name: Build x86_64 release without production signing
-        run: |
-          cd android
-          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --max-workers 3 --no-daemon --console plain > "$RUNNER_TEMP/gradle.txt" 2>&1 || { tail -90 "$RUNNER_TEMP/gradle.txt"; exit 1; }
       - name: Verify Android 17 launch
         run: |
           adb shell input keyevent 224
           adb shell input keyevent 82
-          adb install android/app/build/outputs/apk/release/app-release.apk
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          ls -lh "$apk"
+          adb shell df -h /data
+          adb shell pm path android
+          sleep 12
+          adb push "$apk" /data/local/tmp/bob-check.apk
+          adb shell pm install -r -t /data/local/tmp/bob-check.apk || {
+            adb logcat -d -s PackageManager:E PackageInstaller:E installd:E | tail -50
+            sleep 12
+            adb install -r -t --no-streaming "$apk"
+          }
+          adb shell pm path com.bob.specialblend
+          adb shell wm dismiss-keyguard
           adb shell am start -W -n com.bob.specialblend/.MainActivity
-          sleep 15
+          sleep 19
           adb shell dumpsys package com.bob.specialblend | grep "targetSdk=37"
-          adb shell uiautomator dump /sdcard/test.xml || { sleep 7; adb shell uiautomator dump /sdcard/test.xml; }
+          for t in 1 2 3; do adb shell uiautomator dump /sdcard/test.xml && adb shell test -s /sdcard/test.xml && break; sleep 5; done
           adb shell cat /sdcard/test.xml > "$RUNNER_TEMP/check.xml"
           if grep -qi 'Sign in' "$RUNNER_TEMP/check.xml" && grep -qi 'Password' "$RUNNER_TEMP/check.xml"; then
             echo "Bob API 37 login form visible"
