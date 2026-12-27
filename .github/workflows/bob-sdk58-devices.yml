@@ -7,6 +7,8 @@ permissions:
 jobs:
   iphone:
     runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 30
     defaults:
       run:
@@ -20,6 +22,7 @@ jobs:
           node-version: 24
       - name: Select an iOS 27 iPhone
         run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then unset DEVELOPER_DIR; echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"; fi
           xcodebuild -version
           xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,v in json.load(sys.stdin)["devices"].items() if "iOS-27-" in k for d in v if "iPhone" in d["name"]))' > "$RUNNER_TEMP/iphone"
       - run: npm ci --no-fund --no-audit
@@ -68,27 +71,51 @@ jobs:
           java-version: 17
       - run: npm ci --no-fund --no-audit
       - run: npx expo prebuild --platform android --no-install
+      - name: Boot the Android 17 emulator
+        run: |
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          image=$(sdkmanager --list | awk -F'|' '/system-images;android-37(\.0)?;google_apis;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
+          test -n "$image"
+          sdkmanager "$image" emulator >/dev/null
+          export ANDROID_USER_HOME="$HOME/.android" ANDROID_EMULATOR_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd --force --name Bob17 --device pixel_6 --path "$ANDROID_AVD_HOME/Bob17.avd" --package "$image"
+          test -f "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
+          if ! test -e "$ANDROID_AVD_HOME/Bob17.ini"; then
+            printf 'avd.ini.encoding=UTF-8\npath=%s/Bob17.avd\npath.rel=avd/Bob17.avd\ntarget=android-37\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/Bob17.ini"
+          fi
+          echo "disk.dataPartition.size=1536M" >> "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
+          emulator -list-avds | grep Bob17
+          df -h "$HOME"
+          adb start-server
+          if ! test -w /dev/kvm; then sudo setfacl -m u:runner:rw /dev/kvm; fi
+          emulator -avd Bob17 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none -gpu swiftshader -memory 3072 -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          for i in {1..100}; do
+            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
+            if ! kill -0 "$pid" || [ "$i" = 100 ]; then tail -50 "$RUNNER_TEMP/emulator.log"; exit 1; fi
+            sleep 3
+          done
+          adb shell getprop ro.build.version.sdk | grep 37
+          adb shell input keyevent 82
+          adb shell settings put system screen_off_timeout 3600000
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
       - name: Build x86_64 release without production signing
         run: |
           cd android
           ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --max-workers 3 --no-daemon --console plain > "$RUNNER_TEMP/gradle.txt" 2>&1 || { tail -90 "$RUNNER_TEMP/gradle.txt"; exit 1; }
       - name: Verify Android 17 launch
         run: |
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          image=$(sdkmanager --list | awk -F'|' '/system-images;android-37(\.0)?;google_apis;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
-          test -n "$image"
-          sdkmanager "$image" emulator >/dev/null
-          echo no | avdmanager create avd --name Bob17 --package "$image"
-          if ! test -w /dev/kvm; then sudo setfacl -m u:runner:rw /dev/kvm; fi
-          emulator -avd Bob17 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          timeout 240 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
-          adb shell getprop ro.build.version.sdk | grep 37
+          adb shell input keyevent 224
           adb shell input keyevent 82
           adb install android/app/build/outputs/apk/release/app-release.apk
           adb shell am start -W -n com.bob.specialblend/.MainActivity
-          sleep 10
+          sleep 15
           adb shell dumpsys package com.bob.specialblend | grep "targetSdk=37"
-          adb shell uiautomator dump /sdcard/test.xml
+          adb shell uiautomator dump /sdcard/test.xml || { sleep 7; adb shell uiautomator dump /sdcard/test.xml; }
           adb shell cat /sdcard/test.xml > "$RUNNER_TEMP/check.xml"
           if grep -qi 'Sign in' "$RUNNER_TEMP/check.xml" && grep -qi 'Password' "$RUNNER_TEMP/check.xml"; then
             echo "Bob API 37 login form visible"
