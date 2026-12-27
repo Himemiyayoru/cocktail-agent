@@ -66,7 +66,8 @@ function fixture(os = 'ios') {
   }
   const imports = {
     'expo-iap': store, './api': { apiRequest, API_BASE: 'https://example.test' },
-    'react-native': { Platform: { OS: os } }, '@react-native-async-storage/async-storage': { default: storage },
+    'react-native': { Platform: { OS: os } },
+    '@react-native-async-storage/async-storage': { __esModule: true, default: storage },
   };
   const client = {};
   const environment = { EXPO_PUBLIC_ENABLE_PHONE_AUTH: 'false' };

@@ -43,7 +43,7 @@ export function AnimatedSplashOverlay() {
           scheduleOnRN(setVisible, false);
         }
       })}
-      style={styles.splashOverlay}>
+      style={[StyleSheet.absoluteFill, styles.splashOverlay]}>
       {image}
     </Animated.View>
   ) : (
@@ -53,7 +53,7 @@ export function AnimatedSplashOverlay() {
           setAnimate(true);
         });
       }}
-      style={styles.splashOverlay}>
+      style={[StyleSheet.absoluteFill, styles.splashOverlay]}>
       {image}
     </View>
   );
@@ -139,7 +139,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
   },
   splashOverlay: {
-    ...StyleSheet.absoluteFillObject,
     backgroundColor: '#208AEF',
     alignItems: 'center',
     justifyContent: 'center',
