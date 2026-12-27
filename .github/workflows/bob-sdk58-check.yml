@@ -19,7 +19,10 @@ jobs:
         with:
           node-version: 24
       - name: Resolve SDK dependencies
-        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+        run: |
+          node -p 'process.versions.node'
+          npm --version
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
       - uses: actions/upload-artifact@v4
         with:
           name: mobile-lock
@@ -36,7 +39,7 @@ jobs:
         run: npm run typecheck
       - name: Export both clients
         if: ${{ !cancelled() }}
-        run: npx expo export -p android -p ios --max-workers 2
+        run: npx expo export -p android --max-workers 2 && npx expo export -p ios --max-workers 2
       - name: Inspect native configuration
         if: ${{ !cancelled() }}
         run: |
