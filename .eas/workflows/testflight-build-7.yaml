@@ -1,0 +1,10 @@
+name: Expo Submit iOS 7 to App Store Connect for TestFlight
+on:
+  workflow_dispatch: {}
+jobs:
+  upload_ios_7:
+    name: Upload the signed iOS build to TestFlight
+    type: submit
+    params:
+      build_id: '6bb66476-076b-4fe4-a98e-fa031425b9ff'
+      profile: production
