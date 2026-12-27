@@ -1,10 +1,70 @@
-name: Verify Bob cold launch on Android 17
+name: Verify Bob cold launch on iOS 27 and Android 17
 on:
   push:
     branches: [bob/sdk58-device-checks]
 permissions:
   contents: read
 jobs:
+  iphone:
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    timeout-minutes: 39
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Select an iOS 27 iPhone
+        run: |
+          if [ ! -d "$DEVELOPER_DIR" ]; then unset DEVELOPER_DIR; echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"; fi
+          xcodebuild -version
+          xcrun simctl list runtimes | grep 'iOS 27'
+          xcrun simctl list devices available -j | python3 -c 'import json,sys; dev=[(k,d["name"],d["udid"]) for k,v in json.load(sys.stdin)["devices"].items() if "iOS-27-" in k for d in v if "iPhone" in d["name"]]; print(sorted(dev,key=lambda v:("iOS-27-2" not in v[0],v[1]!="iPhone 17",v[1]))[0][2])' > "$RUNNER_TEMP/iphone"
+      - run: npm ci --no-fund --no-audit
+      - run: npx expo prebuild --platform ios --no-install && cd ios && pod install
+      - name: Compile release for simulator
+        run: |
+          set -o pipefail
+          xcodebuild -workspace ios/BobsSpecialBlend.xcworkspace -scheme BobsSpecialBlend -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/build" CODE_SIGN_IDENTITY=- ONLY_ACTIVE_ARCH=YES ARCHS=arm64 -jobs 3 -quiet build 2>&1 | tail -100
+      - name: Check iOS login screen offline
+        run: |
+          id=$(cat "$RUNNER_TEMP/iphone")
+          timed() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+          df -h "$RUNNER_TEMP"
+          xcrun simctl list devices | grep -B1 "$id"
+          timed 480 xcrun simctl bootstatus "$id" -b
+          echo "Checking SpringBoard readiness"
+          timed 150 xcrun simctl listapps "$id" > "$RUNNER_TEMP/builtin.txt"
+          echo "Installing Bob"
+          app="$RUNNER_TEMP/build/Build/Products/Release-iphonesimulator/BobsSpecialBlend.app"
+          test -d "$app"
+          timed 300 xcrun simctl install "$id" "$app"
+          echo "Launching Bob"
+          timed 150 xcrun simctl launch "$id" com.bob.specialblend
+          sleep 18
+          timed 60 xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
+          cat > "$RUNNER_TEMP/check.swift" <<'SWIFT'
+          import Foundation
+          import Vision
+          let request = VNRecognizeTextRequest()
+          request.recognitionLevel = .accurate
+          try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
+          let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }.joined(separator: " ")
+          let visible = labels.contains("sign in") && (labels.contains("password") || labels.contains("email") || labels.contains("account"))
+          print("Bob iOS login form visible:", visible)
+          if !visible { print(labels.prefix(500)); exit(1) }
+          SWIFT
+          swift "$RUNNER_TEMP/check.swift" "$RUNNER_TEMP/start.png" || {
+            sleep 10
+            timed 60 xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
+            swift "$RUNNER_TEMP/check.swift" "$RUNNER_TEMP/start.png"
+          }
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -32,7 +92,11 @@ jobs:
         run: |
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          image=$(sdkmanager --list | awk -F'|' '/system-images;android-37(\.0)?;google_apis;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
+          sdkmanager --list > "$RUNNER_TEMP/images.txt"
+          image=$(cat "$RUNNER_TEMP/images.txt" | awk -F'|' '/system-images;android-37(\.0)?;default;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
+          if [ -z "$image" ]; then image=$(cat "$RUNNER_TEMP/images.txt" | awk -F'|' '/system-images;android-37(\.0)?;google_apis;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
+          fi
+          echo "$image"
           test -n "$image"
           sdkmanager "$image" emulator >/dev/null
           export ANDROID_USER_HOME="$HOME/.android" ANDROID_EMULATOR_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
@@ -76,17 +140,33 @@ jobs:
             sleep 12
             adb install -r -t --no-streaming "$apk"
           }
-          adb shell pm path com.bob.specialblend
+          app=com.bob.specialblend
+          user=$(adb shell am get-current-user | tr -d '\r')
+          echo "Testing on user $user"
+          adb shell pm path --user "$user" "$app"
           adb shell wm dismiss-keyguard
-          adb shell am start -W -n com.bob.specialblend/.MainActivity
-          sleep 19
-          adb shell dumpsys package com.bob.specialblend | grep "targetSdk=37"
-          for t in 1 2 3; do adb shell uiautomator dump /sdcard/test.xml && adb shell test -s /sdcard/test.xml && break; sleep 5; done
-          adb shell cat /sdcard/test.xml > "$RUNNER_TEMP/check.xml"
-          if grep -qi 'Sign in' "$RUNNER_TEMP/check.xml" && grep -qi 'Password' "$RUNNER_TEMP/check.xml"; then
-            echo "Bob API 37 login form visible"
-          else
-            adb logcat -d -s ReactNativeJS:E AndroidRuntime:E | tail -50
-            grep -o 'text="[^"]*"' "$RUNNER_TEMP/check.xml" | head -40
-            exit 1
-          fi
+          adb shell input keyevent HOME
+          sleep 15
+          adb shell dumpsys package "$app" | grep -E 'MainActivity|targetSdk=|installed=|suspended=|frozen=|enabled=' | head -24 || true
+          for n in {1..5}; do
+            adb shell cmd package resolve-activity --brief --user "$user" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$app"
+            adb shell am start -W --user "$user" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app" || adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1 || true
+            sleep 10
+            if adb shell pidof "$app"; then break; fi
+            sleep 6
+          done
+          adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -3 || true
+          adb shell dumpsys package "$app" | grep targetSdk=37
+          for n in {1..4}; do
+            adb shell uiautomator dump /sdcard/test.xml || true
+            adb shell cat /sdcard/test.xml > "$RUNNER_TEMP/check.xml" || true
+            if grep -qi 'Sign in' "$RUNNER_TEMP/check.xml" && grep -qi 'Password' "$RUNNER_TEMP/check.xml"; then
+              echo "Bob API 37 login form visible"
+              exit 0
+            fi
+            sleep 6
+          done
+          adb logcat -d -s ReactNativeJS:E AndroidRuntime:E | tail -80
+          adb logcat -d | grep -F "$app" | tail -24 || true
+          grep -o 'text="[^"]*"' "$RUNNER_TEMP/check.xml" | head -40 || true
+          exit 1
