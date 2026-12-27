@@ -12,22 +12,12 @@ jobs:
       run:
         working-directory: mobile
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-      - name: Resolve SDK dependencies
-        run: |
-          node -p 'process.versions.node'
-          npm --version
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mobile-lock
-          path: mobile/package-lock.json
-          retention-days: 2
       - run: npm ci --no-audit --no-fund
       - name: Check versions
         run: npx expo install --check
@@ -48,3 +38,6 @@ jobs:
           grep -q UIApplicationSceneManifest ios/BobsSpecialBlend/Info.plist
           grep -E 'targetSdk|compileSdk|buildTools' android/gradle.properties
           grep -q 'android.targetSdkVersion=37' android/gradle.properties
+          grep -q 'NSPhotoLibraryUsageDescription' ios/BobsSpecialBlend/Info.plist
+          grep -q 'NSSpeechRecognitionUsageDescription' ios/BobsSpecialBlend/Info.plist
+          grep -q 'NSMicrophoneUsageDescription' ios/BobsSpecialBlend/Info.plist
