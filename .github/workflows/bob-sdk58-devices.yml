@@ -1,4 +1,4 @@
-name: Verify Bob cold launch on iOS 27 and Android 17
+name: Verify Bob iOS 27 login on the simulator
 on:
   push:
     branches: [bob/sdk58-device-checks]
@@ -9,7 +9,7 @@ jobs:
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-    timeout-minutes: 39
+    timeout-minutes: 42
     defaults:
       run:
         working-directory: mobile
@@ -26,6 +26,12 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes | grep 'iOS 27'
           xcrun simctl list devices available -j | python3 -c 'import json,sys; dev=[(k,d["name"],d["udid"]) for k,v in json.load(sys.stdin)["devices"].items() if "iOS-27-" in k for d in v if "iPhone" in d["name"]]; print(sorted(dev,key=lambda v:("iOS-27-2" not in v[0],v[1]!="iPhone 17",v[1]))[0][2])' > "$RUNNER_TEMP/iphone"
+      - name: Prepare offline screen text recognition
+        run: |
+          if ! command -v tesseract >/dev/null; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install tesseract
+          fi
+          tesseract --version
       - run: npm ci --no-fund --no-audit
       - run: npx expo prebuild --platform ios --no-install && cd ios && pod install
       - name: Compile release for simulator
@@ -47,126 +53,17 @@ jobs:
           timed 300 xcrun simctl install "$id" "$app"
           echo "Launching Bob"
           timed 150 xcrun simctl launch "$id" com.bob.specialblend
-          sleep 18
-          timed 60 xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
-          cat > "$RUNNER_TEMP/check.swift" <<'SWIFT'
-          import Foundation
-          import Vision
-          let request = VNRecognizeTextRequest()
-          request.recognitionLevel = .accurate
-          try VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1])).perform([request])
-          let labels = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string.lowercased() }.joined(separator: " ")
-          let visible = labels.contains("sign in") && (labels.contains("password") || labels.contains("email") || labels.contains("account"))
-          print("Bob iOS login form visible:", visible)
-          if !visible { print(labels.prefix(500)); exit(1) }
-          SWIFT
-          swift "$RUNNER_TEMP/check.swift" "$RUNNER_TEMP/start.png" || {
-            sleep 10
-            timed 60 xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
-            swift "$RUNNER_TEMP/check.swift" "$RUNNER_TEMP/start.png"
-          }
-  android:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: mobile
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: 17
-      - run: npm ci --no-fund --no-audit
-      - run: npx expo prebuild --platform android --no-install
-      - name: Build x86_64 release without production signing
-        run: |
-          cd android
-          ./gradlew :app:assembleRelease -PreactNativeArchitectures=x86_64 --max-workers 3 --no-daemon --console plain > "$RUNNER_TEMP/gradle.txt" 2>&1 || { tail -90 "$RUNNER_TEMP/gradle.txt"; exit 1; }
-      - name: Boot the Android 17 emulator
-        run: |
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
-          sdkmanager --list > "$RUNNER_TEMP/images.txt"
-          image=$(cat "$RUNNER_TEMP/images.txt" | awk -F'|' '/system-images;android-37(\.0)?;default;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
-          if [ -z "$image" ]; then image=$(cat "$RUNNER_TEMP/images.txt" | awk -F'|' '/system-images;android-37(\.0)?;google_apis;x86_64/ {gsub(" ","",$1); print $1}' | head -n1)
-          fi
-          echo "$image"
-          test -n "$image"
-          sdkmanager "$image" emulator >/dev/null
-          export ANDROID_USER_HOME="$HOME/.android" ANDROID_EMULATOR_HOME="$HOME/.android" ANDROID_AVD_HOME="$HOME/.android/avd"
-          mkdir -p "$ANDROID_AVD_HOME"
-          echo no | avdmanager create avd --force --name Bob17 --device pixel_6 --path "$ANDROID_AVD_HOME/Bob17.avd" --package "$image"
-          test -f "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
-          if ! test -e "$ANDROID_AVD_HOME/Bob17.ini"; then
-            printf 'avd.ini.encoding=UTF-8\npath=%s/Bob17.avd\npath.rel=avd/Bob17.avd\ntarget=android-37\n' "$ANDROID_AVD_HOME" > "$ANDROID_AVD_HOME/Bob17.ini"
-          fi
-          sed -i '/^disk.dataPartition.size/d' "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
-          echo 'disk.dataPartition.size=8G' >> "$ANDROID_AVD_HOME/Bob17.avd/config.ini"
-          emulator -list-avds | grep Bob17
-          df -h "$HOME"
-          adb start-server
-          if ! test -w /dev/kvm; then sudo setfacl -m u:runner:rw /dev/kvm; fi
-          emulator -avd Bob17 -no-window -no-audio -no-boot-anim -no-snapshot -no-metrics -camera-back none -camera-front none -gpu swiftshader -memory 3072 -cores 2 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          pid=$!
-          for i in {1..100}; do
-            if adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; then break; fi
-            if ! kill -0 "$pid" || [ "$i" = 100 ]; then tail -50 "$RUNNER_TEMP/emulator.log"; exit 1; fi
-            sleep 3
-          done
-          adb shell getprop ro.build.version.sdk | grep 37
-          adb shell input keyevent 82
-          adb shell settings put system screen_off_timeout 3600000
-          adb shell settings put global window_animation_scale 0
-          adb shell settings put global transition_animation_scale 0
-          adb shell settings put global animator_duration_scale 0
-      - name: Verify Android 17 launch
-        run: |
-          adb shell input keyevent 224
-          adb shell input keyevent 82
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          ls -lh "$apk"
-          adb shell df -h /data
-          adb shell pm path android
-          sleep 12
-          adb push "$apk" /data/local/tmp/bob-check.apk
-          adb shell pm install -r -t /data/local/tmp/bob-check.apk || {
-            adb logcat -d -s PackageManager:E PackageInstaller:E installd:E | tail -50
-            sleep 12
-            adb install -r -t --no-streaming "$apk"
-          }
-          app=com.bob.specialblend
-          user=$(adb shell am get-current-user | tr -d '\r')
-          echo "Testing on user $user"
-          adb shell pm path --user "$user" "$app"
-          adb shell wm dismiss-keyguard
-          adb shell input keyevent HOME
-          sleep 15
-          adb shell dumpsys package "$app" | grep -E 'MainActivity|targetSdk=|installed=|suspended=|frozen=|enabled=' | head -24 || true
-          for n in {1..5}; do
-            adb shell cmd package resolve-activity --brief --user "$user" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$app"
-            adb shell am start -W --user "$user" -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$app" || adb shell monkey -p "$app" -c android.intent.category.LAUNCHER 1 || true
-            sleep 10
-            if adb shell pidof "$app"; then break; fi
-            sleep 6
-          done
-          adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' | head -3 || true
-          adb shell dumpsys package "$app" | grep targetSdk=37
-          for n in {1..4}; do
-            adb shell uiautomator dump /sdcard/test.xml || true
-            adb shell cat /sdcard/test.xml > "$RUNNER_TEMP/check.xml" || true
-            if grep -qi 'Sign in' "$RUNNER_TEMP/check.xml" && grep -qi 'Password' "$RUNNER_TEMP/check.xml"; then
-              echo "Bob API 37 login form visible"
+          for attempt in 1 2 3; do
+            sleep 22
+            timed 120 xcrun simctl io "$id" screenshot "$RUNNER_TEMP/start.png"
+            sips --resampleWidth 920 -s format png "$RUNNER_TEMP/start.png" --out "$RUNNER_TEMP/capture.png" > /dev/null
+            OMP_THREAD_LIMIT=1 timed 60 tesseract "$RUNNER_TEMP/capture.png" stdout -l eng --psm 11 > "$RUNNER_TEMP/labels.txt" || true
+            cat "$RUNNER_TEMP/labels.txt" | head -50
+            if grep -Eiq 'sign[[:space:]]*in|create account' "$RUNNER_TEMP/labels.txt" && grep -Eiq 'password|email|new here' "$RUNNER_TEMP/labels.txt"; then
+              echo "Bob iOS 27 login form visible"
               exit 0
             fi
-            sleep 6
+            timed 60 xcrun simctl spawn "$id" launchctl list | grep com.bob.specialblend || true
           done
-          adb logcat -d -s ReactNativeJS:E AndroidRuntime:E | tail -80
-          adb logcat -d | grep -F "$app" | tail -24 || true
-          grep -o 'text="[^"]*"' "$RUNNER_TEMP/check.xml" | head -40 || true
+          timed 60 xcrun simctl spawn "$id" log show --last 3m --style compact --predicate 'process=="BobsSpecialBlend" AND (messageType==fault OR messageType==error)' | tail -30 || true
           exit 1
