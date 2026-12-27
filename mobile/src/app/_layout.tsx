@@ -59,10 +59,10 @@ function RootLayoutNav() {
   return (
     <>
       <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.background } }}>
-        <Stack.Protected guard={status === 'signedOut'}>
+        <Stack.Protected guard={status === 'signedOut'} redirectTo="index">
           <Stack.Screen name="login" />
         </Stack.Protected>
-        <Stack.Protected guard={status === 'signedIn'}>
+        <Stack.Protected guard={status === 'signedIn'} redirectTo="login">
           <Stack.Screen name="index" />
           <Stack.Screen name="(tabs)" />
           <Stack.Screen name="category/[name]" />

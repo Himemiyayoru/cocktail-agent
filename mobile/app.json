@@ -19,7 +19,9 @@
       }
     },
     "android": {
-      "permissions": ["android.permission.RECORD_AUDIO"],
+      "permissions": [
+        "android.permission.RECORD_AUDIO"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#000000",
         "foregroundImage": "./assets/images/icon.png"
@@ -40,8 +42,26 @@
           "backgroundColor": "#000000",
           "image": "./assets/images/splash.png",
           "resizeMode": "contain",
-          "android": { "imageWidth": 288 },
-          "ios": { "imageWidth": 700 }
+          "android": {
+            "imageWidth": 288
+          },
+          "ios": {
+            "imageWidth": 700
+          }
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "compileSdkVersion": 37,
+            "targetSdkVersion": 37,
+            "buildToolsVersion": "37.0.0",
+            "enableMinifyInReleaseBuilds": false
+          },
+          "ios": {
+            "deploymentTarget": "16.4"
+          }
         }
       ]
     ],

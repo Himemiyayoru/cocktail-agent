@@ -43,7 +43,7 @@ export function StartupSplash({ ready, onFinish }: Props) {
 
   return (
     <Animated.View
-      style={[styles.overlay, { opacity }]}
+      style={[StyleSheet.absoluteFill, styles.overlay, { opacity }]}
       pointerEvents="none"
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
@@ -63,7 +63,6 @@ export function StartupSplash({ ready, onFinish }: Props) {
 
 const styles = StyleSheet.create({
   overlay: {
-    ...StyleSheet.absoluteFillObject,
     backgroundColor: '#000000',
     zIndex: 1000,
     alignItems: 'center',
